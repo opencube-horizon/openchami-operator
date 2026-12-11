@@ -12,6 +12,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -40,19 +41,11 @@ const (
 	bootServicePort       = int32(27778)
 	bootServicePortName   = "http"
 	bootServiceHealthPath = "/boot/v1/service/status"
-
-	bootServiceDBName = "boot_service"
-	bootServiceDBUser = "boot_service"
-	bootServiceDBPort = "5432"
+	bootServiceDBName     = "boot_service"
 
 	// S3 secret keys (shared across services).
 	s3AccessKeyKey = "access_key"
 	s3SecretKeyKey = "secret_key"
-
-	// In-cluster Postgres host template. The "%s" placeholders are the
-	// cluster name. Service URLs are resolved via ServiceURL() in helpers.go
-	// so that spec.services.<svc>.externalEndpoint overrides are honoured.
-	postgresRWHostTemplate = "openchami-%s-postgres-rw.openchami-%s.svc.cluster.local"
 )
 
 // BootServiceReconciler ensures the boot-service Deployment, Service, and PDB exist.
@@ -67,6 +60,11 @@ func (r *BootServiceReconciler) Reconcile(ctx context.Context, cp *openchamiv1al
 	if !ServiceDeployedInCluster(cp, ServiceBootService) {
 		log.Info("boot-service not operator-managed (disabled or external), skipping deployment")
 		return ctrl.Result{}, nil
+	}
+
+	pvc := r.buildPVC(cp)
+	if err := r.Client.Patch(ctx, pvc, client.Apply, client.ForceOwnership, client.FieldOwner(fieldManager)); err != nil { //nolint:staticcheck // SSA via Patch
+		return ctrl.Result{}, fmt.Errorf("applying boot-service PVC: %w", err)
 	}
 
 	dep := r.buildDeployment(cp)
@@ -127,10 +125,30 @@ func (r *BootServiceReconciler) Reconcile(ctx context.Context, cp *openchamiv1al
 
 func (r *BootServiceReconciler) Describe(cp *openchamiv1alpha1.OpenCHAMIControlPlane) ([]client.Object, error) {
 	return []client.Object{
+		r.buildPVC(cp),
 		r.buildDeployment(cp),
 		r.buildService(cp),
 		r.buildPDB(cp),
 	}, nil
+}
+
+func (r *BootServiceReconciler) buildPVC(cp *openchamiv1alpha1.OpenCHAMIControlPlane) *corev1.PersistentVolumeClaim {
+	size := cp.Spec.Services.BootService.StorageSize
+	if size.IsZero() {
+		size = resource.MustParse("1Gi")
+	}
+	pvc := &corev1.PersistentVolumeClaim{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaim"},
+		ObjectMeta: metav1.ObjectMeta{Name: ServiceBootService + "-data", Namespace: ControlPlaneNamespace(cp)},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: size}},
+		},
+	}
+	if cp.Spec.StorageClass != "" {
+		pvc.Spec.StorageClassName = &cp.Spec.StorageClass
+	}
+	return pvc
 }
 
 // bootServicePodLabels returns the canonical label set for boot-service pods.
@@ -154,11 +172,15 @@ func (r *BootServiceReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMIC
 	// /app/data. Mount the writable emptyDir there so the binary's
 	// default storage path becomes writable. See DataVolumeAt for why
 	// --data-dir / BOOT_SERVICE_DATA_DIR cannot be used to override this.
-	dataVol, dataMount := DataVolumeAt("/app/data")
+	dataVol := corev1.Volume{
+		Name: "data",
+		VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+			ClaimName: ServiceBootService + "-data",
+		}},
+	}
+	dataMount := corev1.VolumeMount{Name: "data", MountPath: "/app/data"}
 
-	dbCredsName := SecretName(cp, SuffixBootServiceDB)
 	s3CredsName := SecretName(cp, SuffixS3Credentials)
-	name := cp.Spec.ClusterName
 
 	env := []corev1.EnvVar{
 		// Override the default :8080 listen port to match the operator's
@@ -168,19 +190,6 @@ func (r *BootServiceReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMIC
 		// listens on 8080 while the Service/probe target 27778 — startup
 		// probe fails and the pod CrashLoops.
 		{Name: "BOOT_SERVICE_PORT", Value: fmt.Sprintf("%d", bootServicePort)},
-		{Name: "BOOT_SERVICE_DBHOST", Value: fmt.Sprintf(postgresRWHostTemplate, name, name)},
-		{Name: "BOOT_SERVICE_DBPORT", Value: bootServiceDBPort},
-		{Name: "BOOT_SERVICE_DBNAME", Value: bootServiceDBName},
-		{Name: "BOOT_SERVICE_DBUSER", Value: bootServiceDBUser},
-		{
-			Name: "BOOT_SERVICE_DBPASS",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{Name: dbCredsName},
-					Key:                  VaultKeyDBPassword,
-				},
-			},
-		},
 		// boot-service v0.1.5 reads its HSM/SMD upstream from
 		// `--hsm-url` (mapstructure: hsm_url). With viper prefix
 		// BOOT_SERVICE_ and dash→underscore replacement that resolves
@@ -223,26 +232,18 @@ func (r *BootServiceReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMIC
 			},
 		},
 		{Name: "BOOT_SERVICE_JWKS_URL", Value: bootServiceTokensmithURL(cp) + "/.well-known/jwks.json"},
-		{Name: "BOOT_SERVICE_S3_ENDPOINT", Value: cp.Spec.Platform.ObjectStorage.Endpoint},
-		{Name: "BOOT_SERVICE_S3_BUCKET", Value: BootBucketName(cp)},
-		{
-			Name: "BOOT_SERVICE_S3_ACCESS_KEY",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{Name: s3CredsName},
-					Key:                  s3AccessKeyKey,
-				},
-			},
-		},
-		{
-			Name: "BOOT_SERVICE_S3_SECRET_KEY",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{Name: s3CredsName},
-					Key:                  s3SecretKeyKey,
-				},
-			},
-		},
+	}
+	if cp.Spec.Platform.ObjectStorage.Endpoint != "" {
+		env = append(env,
+			corev1.EnvVar{Name: "BOOT_SERVICE_S3_ENDPOINT", Value: cp.Spec.Platform.ObjectStorage.Endpoint},
+			corev1.EnvVar{Name: "BOOT_SERVICE_S3_BUCKET", Value: BootBucketName(cp)},
+			corev1.EnvVar{Name: "BOOT_SERVICE_S3_ACCESS_KEY", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: s3CredsName}, Key: s3AccessKeyKey,
+			}}},
+			corev1.EnvVar{Name: "BOOT_SERVICE_S3_SECRET_KEY", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: s3CredsName}, Key: s3SecretKeyKey,
+			}}},
+		)
 	}
 
 	// mTLS service-identity wiring: per the upstream prompt
@@ -308,9 +309,6 @@ func (r *BootServiceReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMIC
 		container.Resources = *res
 	}
 
-	maxUnavailable := intstr.FromInt32(0)
-	maxSurge := intstr.FromInt32(1)
-
 	return &appsv1.Deployment{
 		TypeMeta: metav1.TypeMeta{APIVersion: appsAPIVersion, Kind: kindDeployment},
 		ObjectMeta: metav1.ObjectMeta{
@@ -320,13 +318,7 @@ func (r *BootServiceReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMIC
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
-			Strategy: appsv1.DeploymentStrategy{
-				Type: appsv1.RollingUpdateDeploymentStrategyType,
-				RollingUpdate: &appsv1.RollingUpdateDeployment{
-					MaxUnavailable: &maxUnavailable,
-					MaxSurge:       &maxSurge,
-				},
-			},
+			Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType},
 			Selector: &metav1.LabelSelector{MatchLabels: labels},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},

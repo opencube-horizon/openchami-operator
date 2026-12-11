@@ -23,7 +23,7 @@ import (
 func newBootServiceCluster(name string) *openchamiv1alpha1.OpenCHAMIControlPlane {
 	cp := newControlPlane(name)
 	cp.Spec.Services.BootService.Enabled = true
-	cp.Spec.Services.BootService.Replicas = 2
+	cp.Spec.Services.BootService.Replicas = 1
 	return cp
 }
 
@@ -87,32 +87,18 @@ func TestBootServiceReconciler_AppliesAllResources(t *testing.T) {
 	if len(cont.Ports) != 1 || cont.Ports[0].ContainerPort != 27778 {
 		t.Errorf("expected single port 27778, got %+v", cont.Ports)
 	}
-	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != 2 {
-		t.Errorf("expected replicas=2, got %v", dep.Spec.Replicas)
+	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != 1 {
+		t.Errorf("expected replicas=1, got %v", dep.Spec.Replicas)
+	}
+	if dep.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType {
+		t.Errorf("expected Recreate strategy, got %q", dep.Spec.Strategy.Type)
 	}
 	if dep.Spec.Template.Spec.ServiceAccountName != ServiceBootService {
 		t.Errorf("expected ServiceAccountName=%q, got %q", ServiceBootService, dep.Spec.Template.Spec.ServiceAccountName)
 	}
 
-	dbpass, ok := bootServiceEnvByName(cont.Env, "BOOT_SERVICE_DBPASS")
-	if !ok {
-		t.Fatalf("BOOT_SERVICE_DBPASS env var missing")
-	}
-	if dbpass.ValueFrom == nil || dbpass.ValueFrom.SecretKeyRef == nil {
-		t.Fatalf("BOOT_SERVICE_DBPASS missing SecretKeyRef")
-	}
-	if dbpass.ValueFrom.SecretKeyRef.Name != SecretName(cp, SuffixBootServiceDB) {
-		t.Errorf("BOOT_SERVICE_DBPASS expected secret %q, got %q",
-			SecretName(cp, SuffixBootServiceDB), dbpass.ValueFrom.SecretKeyRef.Name)
-	}
-	if dbpass.ValueFrom.SecretKeyRef.Key != VaultKeyDBPassword {
-		t.Errorf("BOOT_SERVICE_DBPASS expected key %q, got %q",
-			VaultKeyDBPassword, dbpass.ValueFrom.SecretKeyRef.Key)
-	}
-
-	dbname, _ := bootServiceEnvByName(cont.Env, "BOOT_SERVICE_DBNAME")
-	if dbname.Value != bootServiceDBName {
-		t.Errorf("BOOT_SERVICE_DBNAME expected %q, got %q", bootServiceDBName, dbname.Value)
+	if _, ok := bootServiceEnvByName(cont.Env, "BOOT_SERVICE_DBPASS"); ok {
+		t.Error("dead boot-service database environment variables must not be set")
 	}
 
 	s3ak, ok := bootServiceEnvByName(cont.Env, "BOOT_SERVICE_S3_ACCESS_KEY")
@@ -146,6 +132,10 @@ func TestBootServiceReconciler_AppliesAllResources(t *testing.T) {
 	}
 	if pdb.Spec.MinAvailable == nil || pdb.Spec.MinAvailable.IntValue() != 1 {
 		t.Errorf("expected PDB MinAvailable=1, got %+v", pdb.Spec.MinAvailable)
+	}
+	pvc := &corev1.PersistentVolumeClaim{}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: ServiceBootService + "-data"}, pvc); err != nil {
+		t.Fatalf("getting boot-service PVC: %v", err)
 	}
 }
 
@@ -327,13 +317,6 @@ func TestBootServiceReconciler_TwoClustersIsolated(t *testing.T) {
 		}
 
 		cont := dep.Spec.Template.Spec.Containers[0]
-		dbpass, _ := bootServiceEnvByName(cont.Env, "BOOT_SERVICE_DBPASS")
-		expectedDBSecret := "openchami-" + name + "-" + SuffixBootServiceDB
-		if dbpass.ValueFrom.SecretKeyRef.Name != expectedDBSecret {
-			t.Errorf("[%s] expected DB secret %q, got %q", name, expectedDBSecret,
-				dbpass.ValueFrom.SecretKeyRef.Name)
-		}
-
 		s3ak, _ := bootServiceEnvByName(cont.Env, "BOOT_SERVICE_S3_ACCESS_KEY")
 		expectedS3Secret := "openchami-" + name + "-" + SuffixS3Credentials
 		if s3ak.ValueFrom.SecretKeyRef.Name != expectedS3Secret {
@@ -341,10 +324,5 @@ func TestBootServiceReconciler_TwoClustersIsolated(t *testing.T) {
 				s3ak.ValueFrom.SecretKeyRef.Name)
 		}
 
-		dbhost, _ := bootServiceEnvByName(cont.Env, "BOOT_SERVICE_DBHOST")
-		expectedHost := "openchami-" + name + "-postgres-rw.openchami-" + name + ".svc.cluster.local"
-		if dbhost.Value != expectedHost {
-			t.Errorf("[%s] expected DBHOST %q, got %q", name, expectedHost, dbhost.Value)
-		}
 	}
 }

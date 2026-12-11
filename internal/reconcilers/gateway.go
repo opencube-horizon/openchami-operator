@@ -312,6 +312,14 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, cp *openchamiv1alpha1
 	// installs the CRD. The Gateway resource itself + non-JWT
 	// routes still apply, so the cluster stays partially usable.
 	objs := r.objectsAlways(cp)
+	if gatewayClassName(cp) != "envoy" {
+		for _, obj := range objs {
+			if err := r.Client.Patch(ctx, obj, client.Apply, client.ForceOwnership, client.FieldOwner(fieldManager)); err != nil { //nolint:staticcheck // SSA via Patch
+				return ctrl.Result{}, fmt.Errorf("applying %s/%s: %w", obj.GetObjectKind().GroupVersionKind().Kind, obj.GetName(), err)
+			}
+		}
+		return r.reportGatewayStatus(ctx, cp)
+	}
 	tokensmithReady := tokensmithJWKSReady(cp)
 	btlsAvailable := r.backendTLSPolicyAvailable(ctx, log)
 	needsBTLS := tokensmithMTLSEnabled(cp)
@@ -371,6 +379,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, cp *openchamiv1alpha1
 		return ctrl.Result{RequeueAfter: gatewayRequeueAfter}, nil
 	}
 
+	return r.reportGatewayStatus(ctx, cp)
+}
+
+func (r *GatewayReconciler) reportGatewayStatus(ctx context.Context, cp *openchamiv1alpha1.OpenCHAMIControlPlane) (ctrl.Result, error) {
 	current := &gwapiv1.Gateway{}
 	getErr := r.Client.Get(ctx, types.NamespacedName{
 		Namespace: ControlPlaneNamespace(cp), Name: gatewayName,
@@ -394,7 +406,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, cp *openchamiv1alpha1
 			Type:               conditions.ConditionGatewayReady,
 			Status:             metav1.ConditionFalse,
 			Reason:             conditions.ReasonNotProgrammed,
-			Message:            "waiting for Gateway Programmed=True from Envoy Gateway",
+			Message:            "waiting for Gateway Programmed=True",
 			ObservedGeneration: cp.Generation,
 		})
 		// Don't keep stale gateway info — if Programmed flips back to
@@ -409,7 +421,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, cp *openchamiv1alpha1
 		Type:               conditions.ConditionGatewayReady,
 		Status:             metav1.ConditionTrue,
 		Reason:             conditions.ReasonReady,
-		Message:            "Envoy Gateway reports Programmed=True",
+		Message:            "Gateway reports Programmed=True",
 		ObservedGeneration: cp.Generation,
 	})
 	// Publish the canonical ingress URL + per-service path map so
@@ -464,10 +476,10 @@ func (r *GatewayReconciler) objectsAlways(cp *openchamiv1alpha1.OpenCHAMIControl
 		r.buildGateway(cp),
 		r.buildHTTPRedirectRoute(cp),
 	}
-	if ServiceDeployedInCluster(cp, ServiceTokensmith) {
+	if gatewayClassName(cp) == "envoy" && ServiceDeployedInCluster(cp, ServiceTokensmith) {
 		objs = append(objs, r.buildTokensmithRoute(cp))
 	}
-	if ServiceDeployedInCluster(cp, ServiceMetadataService) {
+	if gatewayClassName(cp) == "envoy" && ServiceDeployedInCluster(cp, ServiceMetadataService) {
 		objs = append(objs, r.buildMetadataPublicRoute(cp))
 	}
 	// SMD / boot-service public read-only routes carry no SecurityPolicy,
@@ -561,23 +573,23 @@ func (r *GatewayReconciler) objectsRequiringTokensmith(cp *openchamiv1alpha1.Ope
 	}
 	if ServiceDeployedInCluster(cp, ServiceSMD) {
 		objs = append(objs,
-			r.buildSMDRoute(cp),
 			r.buildSecurityPolicy(cp, policyJWTSMD, routeSMD),
 			r.buildSMDRateLimit(cp),
+			r.buildSMDRoute(cp),
 		)
 	}
 	if ServiceDeployedInCluster(cp, ServiceBootService) {
 		objs = append(objs,
-			r.buildBootServiceRoute(cp),
-			r.buildBootAdminRoute(cp),
 			r.buildSecurityPolicy(cp, policyJWTBoot, routeBootService),
 			r.buildSecurityPolicy(cp, policyJWTBootAdmin, routeBootAdmin),
+			r.buildBootServiceRoute(cp),
+			r.buildBootAdminRoute(cp),
 		)
 	}
 	if ServiceDeployedInCluster(cp, ServiceMetadataService) {
 		objs = append(objs,
-			r.buildMetadataAdminRoute(cp),
 			r.buildSecurityPolicy(cp, policyJWTMetaAdmin, routeMetadataAdmin),
+			r.buildMetadataAdminRoute(cp),
 		)
 	}
 	return objs
@@ -672,7 +684,7 @@ func (r *GatewayReconciler) buildGateway(cp *openchamiv1alpha1.OpenCHAMIControlP
 	secretRef := gwapiv1.SecretObjectReference{
 		Name: gwapiv1.ObjectName(GatewayTLSSecretName(cp)),
 	}
-	return &gwapiv1.Gateway{
+	gateway := &gwapiv1.Gateway{
 		TypeMeta: metav1.TypeMeta{APIVersion: gatewayAPIVersion, Kind: kindGateway},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      gatewayName,
@@ -701,6 +713,11 @@ func (r *GatewayReconciler) buildGateway(cp *openchamiv1alpha1.OpenCHAMIControlP
 			},
 		},
 	}
+	if cp.Spec.Networking.Address != "" {
+		addressType := gwapiv1.IPAddressType
+		gateway.Spec.Addresses = []gwapiv1.GatewaySpecAddress{{Type: &addressType, Value: cp.Spec.Networking.Address}}
+	}
+	return gateway
 }
 
 // httpParentRef returns the parentRef pointing at the HTTP listener of the

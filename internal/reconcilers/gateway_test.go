@@ -145,6 +145,41 @@ func TestGatewayReconciler_AppliesAllHTTPRoutes(t *testing.T) {
 	}
 }
 
+func TestGatewayReconciler_applies_only_public_routes_for_Cilium(t *testing.T) {
+	// Given
+	scheme := newScheme(t)
+	cp := newControlPlane("alpha")
+	cp.Spec.Networking.GatewayClass = "cilium"
+	cp.Spec.Networking.Address = "10.97.3.36"
+	apimeta.SetStatusCondition(&cp.Status.Conditions, metav1.Condition{Type: conditions.ConditionCertificatesValid, Status: metav1.ConditionTrue, Reason: conditions.ReasonReady})
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cp).Build()
+	r := &GatewayReconciler{Client: c, Recorder: record.NewFakeRecorder(10)}
+
+	// When
+	if _, err := r.Reconcile(context.Background(), cp); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	// Then
+	var gateway gwapiv1.Gateway
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: ControlPlaneNamespace(cp), Name: gatewayName}, &gateway); err != nil {
+		t.Fatalf("getting Gateway: %v", err)
+	}
+	if len(gateway.Spec.Addresses) != 1 || gateway.Spec.Addresses[0].Value != "10.97.3.36" {
+		t.Fatalf("Gateway addresses = %#v", gateway.Spec.Addresses)
+	}
+	for _, name := range []string{routeSMD, routeBootService, routeBootAdmin, routeMetadataAdmin, routeTokensmith} {
+		var route gwapiv1.HTTPRoute
+		if err := c.Get(context.Background(), types.NamespacedName{Namespace: ControlPlaneNamespace(cp), Name: name}, &route); !apierrors.IsNotFound(err) {
+			t.Errorf("protected route %q exists: %v", name, err)
+		}
+	}
+	var policy egv1alpha1.SecurityPolicy
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: ControlPlaneNamespace(cp), Name: policyJWTSMD}, &policy); !apierrors.IsNotFound(err) {
+		t.Errorf("Envoy SecurityPolicy exists: %v", err)
+	}
+}
+
 func TestGatewayReconciler_AppliesAllSecurityPolicies(t *testing.T) {
 	cp := newControlPlane("alpha")
 	c := reconcileWithCertsValid(t, cp)

@@ -6,6 +6,7 @@ package reconcilers
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -16,6 +17,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	openchamiv1alpha1 "github.com/openchami/openchami-operator/api/v1alpha1"
 )
 
 func TestSMDReconciler_DisabledSkips(t *testing.T) {
@@ -155,6 +158,43 @@ func TestSMDReconciler_RequeuesUntilAvailable(t *testing.T) {
 	}
 	if st.Ready {
 		t.Errorf("expected status.services[smd].ready=false, got %+v", st)
+	}
+}
+
+func TestSMDReconciler_configures_OIDC_and_client_certificate_auth(t *testing.T) {
+	// Given
+	cp := newControlPlane("alpha")
+	cp.Spec.Services.SMD.Enabled = true
+	cp.Spec.Database.ClientCertAuth = true
+	cp.Spec.Services.SMD.UserOIDC = &openchamiv1alpha1.OIDCTrustSpec{
+		Issuer: "https://idp.example.test", Audience: "openchami", JWKSURL: "https://idp.example.test/jwks",
+	}
+	r := &SMDReconciler{}
+
+	// When
+	dep := r.buildDeployment(cp)
+
+	// Then
+	env := map[string]string{}
+	for _, item := range dep.Spec.Template.Spec.Containers[0].Env {
+		env[item.Name] = item.Value
+	}
+	if _, exists := env[smdDBPassEnvName]; exists {
+		t.Error("SMD_DBPASS must be absent in client-certificate mode")
+	}
+	if env["SMD_AUTH_BACKEND"] != "tokensmith" || env["SMD_AUTH_AUDIENCES"] != "openchami,hsm" {
+		t.Errorf("unexpected auth env: %#v", env)
+	}
+	if env["SMD_AUTH_ISSUER"] != "https://idp.example.test,https://alpha.test.local" {
+		t.Errorf("SMD_AUTH_ISSUER = %q", env["SMD_AUTH_ISSUER"])
+	}
+	if !strings.Contains(env["SMD_DBOPTS"], "sslmode=verify-full") {
+		t.Errorf("SMD_DBOPTS = %q", env["SMD_DBOPTS"])
+	}
+	for _, item := range dep.Spec.Template.Spec.InitContainers[0].Env {
+		if item.Name == smdDBPassEnvName {
+			t.Error("smd-init SMD_DBPASS must be absent in client-certificate mode")
+		}
 	}
 }
 

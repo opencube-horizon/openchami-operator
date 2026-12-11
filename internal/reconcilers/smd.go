@@ -195,6 +195,39 @@ func (r *SMDReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMIControlPl
 		smdVolumes = append(smdVolumes, caVol)
 		smdMounts = append(smdMounts, caMount)
 	}
+	if cp.Spec.Database.ClientCertAuth {
+		smdVolumes = append(smdVolumes,
+			corev1.Volume{Name: "postgres-client", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: ServiceIdentityClientCertSecretName(cp, ServiceSMD)}}},
+			corev1.Volume{Name: "postgres-server-ca", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "openchami-" + cp.Spec.ClusterName + "-postgres-ca"}}},
+		)
+		smdMounts = append(smdMounts,
+			corev1.VolumeMount{Name: "postgres-client", MountPath: "/etc/smd/postgres-client", ReadOnly: true},
+			corev1.VolumeMount{Name: "postgres-server-ca", MountPath: "/etc/smd/postgres-ca", ReadOnly: true},
+		)
+	}
+	env := []corev1.EnvVar{
+		{Name: "SMD_DBHOST", Value: dbHost}, {Name: "SMD_DBPORT", Value: "5432"},
+		{Name: "SMD_DBNAME", Value: ServiceSMD}, {Name: "SMD_DBUSER", Value: ServiceSMD},
+		{Name: "SMD_JWKS_URL", Value: jwksURL},
+	}
+	initEnv := []corev1.EnvVar{}
+	if cp.Spec.Database.ClientCertAuth {
+		dbOpts := "sslmode=verify-full sslcert=/etc/smd/postgres-client/tls.crt sslkey=/etc/smd/postgres-client/tls.key sslrootcert=/etc/smd/postgres-ca/ca.crt"
+		env = append(env, corev1.EnvVar{Name: "SMD_DBOPTS", Value: dbOpts})
+		initEnv = append(initEnv, corev1.EnvVar{Name: "SMD_DBOPTS", Value: dbOpts})
+	} else {
+		password := corev1.EnvVar{Name: smdDBPassEnvName, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: dbCredsSecret}, Key: VaultKeyDBPassword}}}
+		env = append(env, password)
+		initEnv = append(initEnv, password)
+	}
+	if oidc := cp.Spec.Services.SMD.UserOIDC; oidc != nil {
+		env = append(env,
+			corev1.EnvVar{Name: "SMD_AUTH_BACKEND", Value: "tokensmith"},
+			corev1.EnvVar{Name: "SMD_AUTH_ISSUER", Value: oidc.Issuer + "," + tokensmithIssuer(cp)},
+			corev1.EnvVar{Name: "SMD_AUTH_AUDIENCES", Value: oidc.Audience + ",hsm"},
+			corev1.EnvVar{Name: "SMD_JWKS_URL", Value: oidc.JWKSURL + "," + jwksURL},
+		)
+	}
 
 	container := corev1.Container{
 		Name:            ServiceSMD,
@@ -206,22 +239,7 @@ func (r *SMDReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMIControlPl
 			ContainerPort: smdPort,
 			Protocol:      corev1.ProtocolTCP,
 		}},
-		Env: []corev1.EnvVar{
-			{Name: "SMD_DBHOST", Value: dbHost},
-			{Name: "SMD_DBPORT", Value: "5432"},
-			{Name: "SMD_DBNAME", Value: ServiceSMD},
-			{Name: "SMD_DBUSER", Value: ServiceSMD},
-			{
-				Name: smdDBPassEnvName,
-				ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{Name: dbCredsSecret},
-						Key:                  VaultKeyDBPassword,
-					},
-				},
-			},
-			{Name: "SMD_JWKS_URL", Value: jwksURL},
-		},
+		Env:          env,
 		VolumeMounts: smdMounts,
 	}
 
@@ -287,18 +305,8 @@ func (r *SMDReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMIControlPl
 			"-dbuser", ServiceSMD,
 			"-migrationsdir", "/persistent_migrations",
 		},
-		Env: []corev1.EnvVar{
-			{
-				Name: smdDBPassEnvName,
-				ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{Name: dbCredsSecret},
-						Key:                  VaultKeyDBPassword,
-					},
-				},
-			},
-		},
-		VolumeMounts: []corev1.VolumeMount{tmpMount},
+		Env:          initEnv,
+		VolumeMounts: smdMounts,
 	}
 
 	return &appsv1.Deployment{

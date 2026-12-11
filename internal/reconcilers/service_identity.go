@@ -183,6 +183,12 @@ func (r *ServiceIdentityReconciler) applyOrder(cp *openchamiv1alpha1.OpenCHAMICo
 	if ServiceDeployedInCluster(cp, ServiceMetadataService) {
 		objs = append(objs, r.buildClientCertificate(cp, ServiceMetadataService))
 	}
+	if cp.Spec.Database.ClientCertAuth {
+		objs = append(objs,
+			r.buildClientCertificate(cp, ServiceSMD),
+			r.buildClientCertificate(cp, "streaming_replica"),
+		)
+	}
 	return objs
 }
 
@@ -204,6 +210,12 @@ func (r *ServiceIdentityReconciler) missingSecrets(ctx context.Context, cp *open
 	}
 	if ServiceDeployedInCluster(cp, ServiceMetadataService) {
 		want = append(want, ServiceIdentityClientCertSecretName(cp, ServiceMetadataService))
+	}
+	if cp.Spec.Database.ClientCertAuth {
+		want = append(want,
+			ServiceIdentityClientCertSecretName(cp, ServiceSMD),
+			ServiceIdentityClientCertSecretName(cp, "streaming_replica"),
+		)
 	}
 
 	var missing []string

@@ -106,6 +106,9 @@ func (r *DatabaseReconciler) Reconcile(ctx context.Context, cp *openchamiv1alpha
 	// reads the password Secret as part of role reconciliation; if
 	// any are missing the Cluster never becomes healthy.
 	for _, spec := range dbRoleSpecs {
+		if cp.Spec.Database.ClientCertAuth && spec.Role == ServiceSMD {
+			continue
+		}
 		secretName := spec.SecretName(cp)
 		if err := r.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: secretName}, &corev1.Secret{}); apierrors.IsNotFound(err) {
 			apimeta.SetStatusCondition(&cp.Status.Conditions, metav1.Condition{
@@ -223,19 +226,24 @@ func (r *DatabaseReconciler) buildCNPGCluster(cp *openchamiv1alpha1.OpenCHAMICon
 
 	roles := make([]cnpgv1.RoleConfiguration, 0, len(dbRoleSpecs))
 	for _, spec := range dbRoleSpecs {
-		roles = append(roles, cnpgv1.RoleConfiguration{
-			Name:           spec.Role,
-			Ensure:         cnpgv1.EnsurePresent,
-			Login:          true,
-			Comment:        "managed by openchami-operator",
-			PasswordSecret: &cnpgv1.LocalObjectReference{Name: spec.SecretName(cp)},
-		})
+		role := cnpgv1.RoleConfiguration{
+			Name:    spec.Role,
+			Ensure:  cnpgv1.EnsurePresent,
+			Login:   true,
+			Comment: "managed by openchami-operator",
+		}
+		if cp.Spec.Database.ClientCertAuth && spec.Role == ServiceSMD {
+			role.DisablePassword = true
+		} else {
+			role.PasswordSecret = &cnpgv1.LocalObjectReference{Name: spec.SecretName(cp)}
+		}
+		roles = append(roles, role)
 	}
 
 	annotations := argoSyncWaveAnnotation("15")
 	annotations[managedRolesHashAnnotation] = managedRolesHash(cp, roles)
 
-	return &cnpgv1.Cluster{
+	cluster := &cnpgv1.Cluster{
 		TypeMeta: metav1.TypeMeta{APIVersion: cnpgAPIVersion, Kind: cnpgKindCluster},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "openchami-" + cp.Spec.ClusterName + "-postgres",
@@ -259,6 +267,14 @@ func (r *DatabaseReconciler) buildCNPGCluster(cp *openchamiv1alpha1.OpenCHAMICon
 			},
 		},
 	}
+	if cp.Spec.Database.ClientCertAuth {
+		cluster.Spec.Certificates = &cnpgv1.CertificatesConfiguration{
+			ClientCASecret:       ServiceIdentityCASecretName(cp),
+			ReplicationTLSSecret: ServiceIdentityClientCertSecretName(cp, "streaming_replica"),
+		}
+		cluster.Spec.PostgresConfiguration.PgHBA = []string{"hostssl smd smd all cert"}
+	}
+	return cluster
 }
 
 func (r *DatabaseReconciler) buildDatabase(cp *openchamiv1alpha1.OpenCHAMIControlPlane, spec dbRoleSpec) *cnpgv1.Database {

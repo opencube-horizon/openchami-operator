@@ -131,8 +131,16 @@ func (w *OpenCHAMIControlPlaneWebhook) Default(_ context.Context, obj *OpenCHAMI
 	name := obj.Spec.ClusterName
 
 	// Derived defaults — must always be applied because they depend on clusterName.
-	if obj.Spec.Platform.ObjectStorage.Bucket == "" && name != "" {
+	if obj.Spec.Platform.ObjectStorage.Endpoint != "" && obj.Spec.Platform.ObjectStorage.Bucket == "" && name != "" {
 		obj.Spec.Platform.ObjectStorage.Bucket = name + "-boot-images"
+	}
+	if ref := obj.Spec.Platform.ObjectStorage.CredentialsSecretRef; ref != nil {
+		if ref.AccessKeyKey == "" {
+			ref.AccessKeyKey = "access-key"
+		}
+		if ref.SecretKeyKey == "" {
+			ref.SecretKeyKey = "secret-key"
+		}
 	}
 	if obj.Spec.Logging.LogBucket == "" && name != "" {
 		obj.Spec.Logging.LogBucket = name + "-logs"
@@ -151,6 +159,9 @@ func (w *OpenCHAMIControlPlaneWebhook) Default(_ context.Context, obj *OpenCHAMI
 	}
 	if obj.Spec.Database.Instances == 0 {
 		obj.Spec.Database.Instances = 3
+	}
+	if obj.Spec.Database.StorageClass == "" {
+		obj.Spec.Database.StorageClass = obj.Spec.StorageClass
 	}
 	if obj.Spec.NetworkProbe.IntervalSeconds == 0 {
 		obj.Spec.NetworkProbe.IntervalSeconds = 300
@@ -177,7 +188,7 @@ func (w *OpenCHAMIControlPlaneWebhook) Default(_ context.Context, obj *OpenCHAMI
 		obj.Spec.Services.Tokensmith.CLIOIDC.Assignments = []string{DefaultTokensmithCLIAssignment}
 	}
 	if obj.Spec.Services.BootService.Replicas == 0 {
-		obj.Spec.Services.BootService.Replicas = 2
+		obj.Spec.Services.BootService.Replicas = 1
 	}
 	if obj.Spec.Services.MetadataService.Replicas == 0 {
 		obj.Spec.Services.MetadataService.Replicas = 2
@@ -276,7 +287,7 @@ func (w *OpenCHAMIControlPlaneWebhook) validate(ctx context.Context, obj *OpenCH
 	// IPs, etc.). Production endpoints — any publicly-routable host —
 	// still require https://.
 	vaultPath := specPath.Child("platform", "vault", "address")
-	if !isAllowedVaultAddress(obj.Spec.Platform.Vault.Address) {
+	if obj.Spec.Platform.Vault.Address != "" && !isAllowedVaultAddress(obj.Spec.Platform.Vault.Address) {
 		allErrs = append(allErrs, field.Invalid(
 			vaultPath,
 			obj.Spec.Platform.Vault.Address,
@@ -307,6 +318,7 @@ func (w *OpenCHAMIControlPlaneWebhook) validate(ctx context.Context, obj *OpenCH
 
 	// 3. AppRole auth requires AppRoleSecretRef.
 	if obj.Spec.Platform.Vault.AuthMethod == VaultAuthMethodAppRole &&
+		obj.Spec.Platform.Vault.Address != "" &&
 		obj.Spec.Platform.Vault.AppRoleSecretRef == nil {
 		allErrs = append(allErrs, field.Required(
 			specPath.Child("platform", "vault", "appRoleSecretRef"),
@@ -320,6 +332,23 @@ func (w *OpenCHAMIControlPlaneWebhook) validate(ctx context.Context, obj *OpenCH
 		allErrs = append(allErrs, field.Required(
 			specPath.Child("services", "tokensmith", "oidcIssuerURL"),
 			"oidcIssuerURL is required when oidcProvider is external",
+		))
+	}
+
+	if replicas := obj.Spec.Services.BootService.Replicas; replicas != 0 && replicas != 1 {
+		allErrs = append(allErrs, field.Invalid(
+			specPath.Child("services", "bootService", "replicas"),
+			replicas,
+			"boot-service requires exactly one replica because its persistent volume uses ReadWriteOnce",
+		))
+	}
+
+	if obj.Spec.Platform.ObjectStorage.Endpoint != "" &&
+		obj.Spec.Platform.Vault.Address == "" &&
+		obj.Spec.Platform.ObjectStorage.CredentialsSecretRef == nil {
+		allErrs = append(allErrs, field.Required(
+			specPath.Child("platform", "objectStorage", "credentialsSecretRef"),
+			"credentialsSecretRef is required for object storage when Vault is not configured",
 		))
 	}
 

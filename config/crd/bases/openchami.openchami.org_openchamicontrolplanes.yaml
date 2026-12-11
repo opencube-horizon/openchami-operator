@@ -86,6 +86,11 @@ spec:
                     description: BackupEnabled enables CNPG WAL archiving to the object
                       storage bucket.
                     type: boolean
+                  clientCertAuth:
+                    description: |-
+                      ClientCertAuth uses a cert-manager client certificate with CN=smd and
+                      PostgreSQL cert authentication instead of an SMD database password.
+                    type: boolean
                   instances:
                     default: 3
                     format: int32
@@ -367,6 +372,11 @@ spec:
               networking:
                 description: NetworkingSpec configures the external gateway.
                 properties:
+                  address:
+                    description: |-
+                      Address requests a static Gateway address, for example an IP allocated
+                      through Cilium LB-IPAM.
+                    type: string
                   gatewayClass:
                     default: envoy
                     type: string
@@ -418,13 +428,37 @@ spec:
                   cluster depends on.
                 properties:
                   objectStorage:
-                    description: |-
-                      ObjectStorageSpec configures access to the VersityGW S3-compatible object store.
-                      VersityGW is never deployed by this operator.
+                    description: ObjectStorage enables S3 bucket reconciliation and
+                      boot-service S3 access.
                     properties:
                       bucket:
                         description: Bucket for boot images. Defaults to "{clusterName}-boot-images".
                         type: string
+                      credentialsSecretRef:
+                        description: |-
+                          CredentialsSecretRef references S3 credentials in the
+                          OpenCHAMIControlPlane's namespace. The operator reads the referenced
+                          keys for bucket creation and copies them into the managed control-plane
+                          namespace for boot-service. The source Secret is never modified.
+                        properties:
+                          accessKeyKey:
+                            default: access-key
+                            description: AccessKeyKey is the data key containing the
+                              S3 access key.
+                            type: string
+                          name:
+                            description: Name is the Secret name in the OpenCHAMIControlPlane's
+                              namespace.
+                            minLength: 1
+                            type: string
+                          secretKeyKey:
+                            default: secret-key
+                            description: SecretKeyKey is the data key containing the
+                              S3 secret key.
+                            type: string
+                        required:
+                        - name
+                        type: object
                       endpoint:
                         type: string
                       tlsInsecure:
@@ -436,8 +470,8 @@ spec:
                     type: object
                   vault:
                     description: |-
-                      VaultSpec configures access to the external Vault instance.
-                      Vault is never deployed by this operator.
+                      Vault enables the upstream Vault and Vault Secrets Operator backend.
+                      When omitted, the operator manages ordinary Kubernetes Secrets directly.
                     properties:
                       address:
                         description: Address is the URL the operator uses to communicate
@@ -497,9 +531,6 @@ spec:
                     required:
                     - address
                     type: object
-                required:
-                - objectStorage
-                - vault
                 type: object
               services:
                 description: ServicesSpec configures all operator-managed services.
@@ -654,6 +685,16 @@ spec:
                               More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                             type: object
                         type: object
+                      storageSize:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        default: 1Gi
+                        description: |-
+                          StorageSize is the size of the persistent file-backed data volume.
+                          boot-service v0.1.6 requires one replica because the volume is RWO.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
                       tls:
                         description: |-
                           TLS controls whether the service listens on HTTPS and uses HTTPS probes.
@@ -1281,6 +1322,25 @@ spec:
                               not all services do. Check service-specific documentation.
                             type: boolean
                         type: object
+                      userOIDC:
+                        description: |-
+                          UserOIDC configures SMD to validate user tokens from an external issuer
+                          in addition to service tokens issued by TokenSmith.
+                        properties:
+                          audience:
+                            minLength: 1
+                            type: string
+                          issuer:
+                            format: uri
+                            type: string
+                          jwksURL:
+                            format: uri
+                            type: string
+                        required:
+                        - audience
+                        - issuer
+                        - jwksURL
+                        type: object
                     type: object
                   tokensmith:
                     description: TokensmithSpec configures the tokensmith OIDC token
@@ -1435,6 +1495,15 @@ spec:
                               More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                             type: object
                         type: object
+                      storageSize:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        default: 1Gi
+                        description: StorageSize is the size of the persistent RFC
+                          8693 token stores.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
                       tls:
                         description: |-
                           TLS controls whether the service listens on HTTPS and uses HTTPS probes.
@@ -1456,6 +1525,11 @@ spec:
                         type: object
                     type: object
                 type: object
+              storageClass:
+                description: |-
+                  StorageClass is used by every PVC the operator creates. Empty preserves
+                  upstream behavior and lets Kubernetes select the cluster default.
+                type: string
             required:
             - clusterName
             - domain

@@ -1,0 +1,58 @@
+apiVersion: openchami.openchami.org/v1alpha1
+kind: OpenCHAMIControlPlane
+metadata:
+  name: ochami
+  namespace: default
+spec:
+  clusterName: ochami
+  domain: ochami.pt.horizon-opencube.eu
+  storageClass: ceph-rbd
+  platform:
+    objectStorage:
+      endpoint: https://s3.pt.horizon-opencube.eu
+      credentialsSecretRef:
+        name: ochami-s3
+  networking:
+    gatewayClass: cilium
+    address: 10.97.3.36
+    tls:
+      issuer: openchami-ca
+  database:
+    instances: 1
+    storageClass: ceph-rbd
+    clientCertAuth: true
+  networkProbe:
+    enabled: false
+  services:
+    smd:
+      enabled: true
+      userOIDC:
+        issuer: https://idm.horizon-opencube.eu/oauth2/openid/openchami
+        audience: openchami
+        jwksURL: https://idm.horizon-opencube.eu/oauth2/openid/openchami/public_key.jwk
+    tokensmith:
+      enabled: true
+      oidcProvider: external
+      oidcIssuerURL: https://idm.horizon-opencube.eu/oauth2/openid/openchami
+    bootService:
+      enabled: true
+      replicas: 1
+    metadataService:
+      enabled: true
+    coreDHCP:
+      enabled: true
+      configMapRef:
+        name: coredhcp-ochami
+      nodeSelector:
+        kubernetes.io/hostname: infra2
+        openchami.org/cluster: ochami
+      image:
+        repository: harbor.pt.horizon-opencube.eu/openchami/coresmd
+        tag: TBD
+    magellan:
+      enabled: false
+  logging:
+    enabled: false
+  observability:
+    prometheusOperator: false
+  operatorChannel: stable

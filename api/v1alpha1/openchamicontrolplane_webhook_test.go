@@ -7,6 +7,7 @@ package v1alpha1
 import (
 	"context"
 	"maps"
+	"os"
 	"strings"
 	"testing"
 
@@ -18,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/yaml"
 )
 
 const probeValidationHost = "host"
@@ -159,7 +161,10 @@ func newWebhook(t *testing.T, existing ...client.Object) *OpenCHAMIControlPlaneW
 func TestDefault_AppliesAllDerivedDefaults(t *testing.T) {
 	w := &OpenCHAMIControlPlaneWebhook{}
 	c := &OpenCHAMIControlPlane{
-		Spec: OpenCHAMIControlPlaneSpec{ClusterName: "alpha"},
+		Spec: OpenCHAMIControlPlaneSpec{
+			ClusterName: "alpha",
+			Platform:    PlatformSpec{ObjectStorage: ObjectStorageSpec{Endpoint: wTestS3}},
+		},
 	}
 	if err := w.Default(context.Background(), c); err != nil {
 		t.Fatalf("Default: %v", err)
@@ -214,14 +219,79 @@ func TestDefault_AppliesAllDerivedDefaults(t *testing.T) {
 	if got := c.Spec.Services.Tokensmith.CLIOIDC.Assignments; len(got) != 1 || got[0] != DefaultTokensmithCLIAssignment {
 		t.Errorf("tokensmith.cliOIDC.assignments = %v, want [%q]", got, DefaultTokensmithCLIAssignment)
 	}
-	if c.Spec.Services.BootService.Replicas != 2 {
-		t.Errorf("bootService.replicas = %d, want 2", c.Spec.Services.BootService.Replicas)
+	if c.Spec.Services.BootService.Replicas != 1 {
+		t.Errorf("bootService.replicas = %d, want 1", c.Spec.Services.BootService.Replicas)
 	}
 	if c.Spec.Services.MetadataService.Replicas != 2 {
 		t.Errorf("metadataService.replicas = %d, want 2", c.Spec.Services.MetadataService.Replicas)
 	}
 	if c.Spec.Services.Magellan.ConcurrencyPolicy != batchv1.ForbidConcurrent {
 		t.Errorf("magellan.concurrencyPolicy = %q, want Forbid", c.Spec.Services.Magellan.ConcurrencyPolicy)
+	}
+}
+
+func TestValidateCreate_accepts_optional_platform_modes(t *testing.T) {
+	// Given
+	candidate := newFixtureCluster("alpha")
+	candidate.Spec.Platform = PlatformSpec{}
+	candidate.Spec.Services.Tokensmith.OIDCProvider = "external"
+	candidate.Spec.Services.Tokensmith.OIDCIssuerURL = "https://idp.example.test"
+
+	// When
+	_, err := newWebhook(t).ValidateCreate(context.Background(), candidate)
+
+	// Then
+	if err != nil {
+		t.Fatalf("ValidateCreate: %v", err)
+	}
+}
+
+func TestValidateCreate_requires_direct_S3_credentials_without_Vault(t *testing.T) {
+	// Given
+	candidate := newFixtureCluster("alpha")
+	candidate.Spec.Platform.Vault = VaultSpec{}
+	candidate.Spec.Platform.ObjectStorage.CredentialsSecretRef = nil
+
+	// When
+	_, err := newWebhook(t).ValidateCreate(context.Background(), candidate)
+
+	// Then
+	expectInvalid(t, err, "credentialsSecretRef")
+}
+
+func TestValidateCreate_rejects_multiple_boot_service_replicas(t *testing.T) {
+	// Given
+	candidate := newFixtureCluster("alpha")
+	candidate.Spec.Services.BootService.Replicas = 2
+
+	// When
+	_, err := newWebhook(t).ValidateCreate(context.Background(), candidate)
+
+	// Then
+	expectInvalid(t, err, "bootService.replicas")
+}
+
+func TestValidateCreate_accepts_OpenCUBE_fixture(t *testing.T) {
+	// Given
+	data, err := os.ReadFile("../../test/fixtures/opencube-controlplane.yaml")
+	if err != nil {
+		t.Fatalf("reading fixture: %v", err)
+	}
+	var candidate OpenCHAMIControlPlane
+	if err := yaml.Unmarshal(data, &candidate); err != nil {
+		t.Fatalf("decoding fixture: %v", err)
+	}
+	w := newWebhook(t)
+	if err := w.Default(context.Background(), &candidate); err != nil {
+		t.Fatalf("defaulting fixture: %v", err)
+	}
+
+	// When
+	_, err = w.ValidateCreate(context.Background(), &candidate)
+
+	// Then
+	if err != nil {
+		t.Fatalf("ValidateCreate: %v", err)
 	}
 }
 

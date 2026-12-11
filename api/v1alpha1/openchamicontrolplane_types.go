@@ -249,12 +249,58 @@ type ObjectStorageSpec struct {
 	// TLSInsecure disables TLS certificate verification (dev/test only).
 	// +optional
 	TLSInsecure bool `json:"tlsInsecure,omitempty"`
+
+	// CredentialsSecretRef references S3 credentials in the
+	// OpenCHAMIControlPlane's namespace. The operator reads the referenced
+	// keys for bucket creation and copies them into the managed control-plane
+	// namespace for boot-service. The source Secret is never modified.
+	// +optional
+	CredentialsSecretRef *ObjectStorageCredentialsSecretRef `json:"credentialsSecretRef,omitempty"`
+}
+
+// ObjectStorageCredentialsSecretRef identifies the keys holding S3 credentials.
+type ObjectStorageCredentialsSecretRef struct {
+	// Name is the Secret name in the OpenCHAMIControlPlane's namespace.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// AccessKeyKey is the data key containing the S3 access key.
+	// +kubebuilder:default=access-key
+	// +optional
+	AccessKeyKey string `json:"accessKeyKey,omitempty"`
+
+	// SecretKeyKey is the data key containing the S3 secret key.
+	// +kubebuilder:default=secret-key
+	// +optional
+	SecretKeyKey string `json:"secretKeyKey,omitempty"`
+}
+
+// EffectiveAccessKeyKey returns the configured access-key field or its default.
+func (r ObjectStorageCredentialsSecretRef) EffectiveAccessKeyKey() string {
+	if r.AccessKeyKey == "" {
+		return "access-key"
+	}
+	return r.AccessKeyKey
+}
+
+// EffectiveSecretKeyKey returns the configured secret-key field or its default.
+func (r ObjectStorageCredentialsSecretRef) EffectiveSecretKeyKey() string {
+	if r.SecretKeyKey == "" {
+		return "secret-key"
+	}
+	return r.SecretKeyKey
 }
 
 // PlatformSpec references the external infrastructure this cluster depends on.
 type PlatformSpec struct {
-	Vault         VaultSpec         `json:"vault"`
-	ObjectStorage ObjectStorageSpec `json:"objectStorage"`
+	// Vault enables the upstream Vault and Vault Secrets Operator backend.
+	// When omitted, the operator manages ordinary Kubernetes Secrets directly.
+	// +optional
+	Vault VaultSpec `json:"vault,omitempty"`
+
+	// ObjectStorage enables S3 bucket reconciliation and boot-service S3 access.
+	// +optional
+	ObjectStorage ObjectStorageSpec `json:"objectStorage,omitempty"`
 }
 
 // PublicRoutesSpec controls which of a service's endpoints the operator's
@@ -307,6 +353,21 @@ type SMDSpec struct {
 	// +kubebuilder:validation:XValidation:rule="!has(self.paths) || self.paths.all(p, p.startsWith('/hsm/'))",message="smd publicRoutes.paths must start with /hsm/"
 	// +optional
 	PublicRoutes PublicRoutesSpec `json:"publicRoutes,omitempty"`
+
+	// UserOIDC configures SMD to validate user tokens from an external issuer
+	// in addition to service tokens issued by TokenSmith.
+	// +optional
+	UserOIDC *OIDCTrustSpec `json:"userOIDC,omitempty"`
+}
+
+// OIDCTrustSpec is an external JWT issuer trusted by SMD.
+type OIDCTrustSpec struct {
+	// +kubebuilder:validation:Format=uri
+	Issuer string `json:"issuer"`
+	// +kubebuilder:validation:MinLength=1
+	Audience string `json:"audience"`
+	// +kubebuilder:validation:Format=uri
+	JWKSURL string `json:"jwksURL"`
 }
 
 // CLIOIDCConfig configures the public Vault OIDC client used by native CLI
@@ -355,6 +416,11 @@ type TokensmithSpec struct {
 	// Used only when OIDCProvider is "vault".
 	// +optional
 	CLIOIDC CLIOIDCConfig `json:"cliOIDC,omitempty"`
+
+	// StorageSize is the size of the persistent RFC 8693 token stores.
+	// +kubebuilder:default="1Gi"
+	// +optional
+	StorageSize resource.Quantity `json:"storageSize,omitempty"`
 }
 
 // BootServiceSpec configures the boot-service.
@@ -376,6 +442,12 @@ type BootServiceSpec struct {
 	// +kubebuilder:default=true
 	// +optional
 	HTTPBootScript *bool `json:"httpBootScript,omitempty"`
+
+	// StorageSize is the size of the persistent file-backed data volume.
+	// boot-service v0.1.6 requires one replica because the volume is RWO.
+	// +kubebuilder:default="1Gi"
+	// +optional
+	StorageSize resource.Quantity `json:"storageSize,omitempty"`
 }
 
 // HTTPBootScriptEnabled reports whether the boot script should also be
@@ -541,6 +613,10 @@ type TLSSpec struct {
 type NetworkingSpec struct {
 	// +kubebuilder:default=envoy
 	GatewayClass string `json:"gatewayClass,omitempty"`
+	// Address requests a static Gateway address, for example an IP allocated
+	// through Cilium LB-IPAM.
+	// +optional
+	Address string `json:"address,omitempty"`
 	// +optional
 	TLS TLSSpec `json:"tls,omitempty"`
 }
@@ -561,6 +637,11 @@ type DatabaseSpec struct {
 	// BackupEnabled enables CNPG WAL archiving to the object storage bucket.
 	// +optional
 	BackupEnabled bool `json:"backupEnabled,omitempty"`
+
+	// ClientCertAuth uses a cert-manager client certificate with CN=smd and
+	// PostgreSQL cert authentication instead of an SMD database password.
+	// +optional
+	ClientCertAuth bool `json:"clientCertAuth,omitempty"`
 }
 
 // LoggingSpec configures legendary-funicular log collection infrastructure.
@@ -684,6 +765,11 @@ type OpenCHAMIControlPlaneSpec struct {
 	Logging       LoggingSpec       `json:"logging,omitempty"`
 	Observability ObservabilitySpec `json:"observability,omitempty"`
 	Images        ImagesSpec        `json:"images,omitempty"`
+
+	// StorageClass is used by every PVC the operator creates. Empty preserves
+	// upstream behavior and lets Kubernetes select the cluster default.
+	// +optional
+	StorageClass string `json:"storageClass,omitempty"`
 
 	// OperatorChannel controls reconcile behaviour.
 	// "stable" — always reconcile.

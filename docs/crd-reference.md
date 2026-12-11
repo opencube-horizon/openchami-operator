@@ -10,14 +10,15 @@ Group/version: `openchami.openchami.org/v1alpha1`. Kind: `OpenCHAMIControlPlane`
 |---|---|---|
 | `clusterName` | string | Pattern `^[a-z][a-z0-9-]*$`. Immutable after creation. Determines the namespace `openchami-{clusterName}` and Vault path prefix `openchami/{clusterName}/`. |
 | `domain` | string | FQDN. Used as the SNI / route host on the Envoy gateway. |
-| `platform.vault` | object | See [VaultSpec](#vaultspec). |
-| `platform.objectStorage` | object | See [ObjectStorageSpec](#objectstoragespec). |
 
 ### Optional top-level fields
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `images` | object | `stream=release` | See [ImagesSpec](#imagesspec). Controls container image tag selection. |
+| `storageClass` | string | cluster default | StorageClass for every operator-created PVC. |
+| `platform.vault` | object | omitted | See [VaultSpec](#vaultspec). Omit for direct Kubernetes Secrets. |
+| `platform.objectStorage` | object | omitted | See [ObjectStorageSpec](#objectstoragespec). Omit to disable buckets and boot-service S3. |
 | `networkProbe` | object | disabled | See [NetworkProbeSpec](#networkprobespec). |
 | `services` | object | each subfield enabled | See [ServicesSpec](#servicesspec). |
 | `networking` | object | gatewayClass=`envoy`, issuer auto | See [NetworkingSpec](#networkingspec). |
@@ -43,6 +44,8 @@ spec:
 ```
 
 Vault is **external** (invariant 1). The operator never creates a Vault deployment.
+When `vault` is omitted, the operator creates the ordinary per-cluster Secrets
+directly and preserves every existing value. No VSO object or Vault API call is made.
 
 `address` is the URL the operator uses to communicate with the Vault API — often an
 in-cluster `.svc` address. `oidcIssuer` is the canonical `scheme://host[:port]` (no
@@ -66,9 +69,29 @@ spec:
       endpoint: https://versitygw.example.com:7070  # required
       bucket: foo-boot-images                       # default: "{clusterName}-boot-images"
       tlsInsecure: false                            # default false; dev/test only
+      credentialsSecretRef:                        # required without Vault
+        name: foo-s3                               # source Secret in CR namespace
+        accessKeyKey: access-key                   # default
+        secretKeyKey: secret-key                   # default
 ```
 
 VersityGW is **external** (invariant 1). The operator never creates a gateway.
+The referenced source Secret is read from the `OpenCHAMIControlPlane` namespace;
+the operator copies only the selected keys to the managed namespace.
+
+### OpenCUBE extension fields
+
+| YAML path | Type | Default | Effect |
+|---|---|---|---|
+| `spec.networking.address` | string | empty | Requests a static Gateway IP through `Gateway.spec.addresses`. |
+| `spec.database.clientCertAuth` | bool | false | Uses an SMD client certificate (`CN=smd`) and CNPG `cert` authentication. |
+| `spec.services.smd.userOIDC` | object | omitted | Adds `issuer`, `audience`, and `jwksURL` to SMD's TokenSmith auth backend. |
+| `spec.services.bootService.storageSize` | quantity | `1Gi` | RWO persistent file store; replicas must be one. |
+| `spec.services.tokensmith.storageSize` | quantity | `1Gi` | Persistent RFC 8693 stores. |
+
+For `gatewayClass: cilium`, the operator publishes standard Gateway API objects
+and node-facing public routes only. Envoy `SecurityPolicy` and
+`BackendTrafficPolicy` resources and all administrative routes are omitted.
 
 ### ImagesSpec
 

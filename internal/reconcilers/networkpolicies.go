@@ -12,6 +12,8 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -137,6 +139,12 @@ func (r *NetworkPoliciesReconciler) Reconcile(ctx context.Context, cp *openchami
 			return ctrl.Result{}, fmt.Errorf("applying network policy %s: %w", p.Name, err)
 		}
 	}
+	if gatewayClassName(cp) != "envoy" && r.ciliumNetworkPolicyAvailable() {
+		cnp := r.ciliumGatewayPolicy(cp)
+		if err := r.Client.Patch(ctx, cnp, client.Apply, client.ForceOwnership, client.FieldOwner(fieldManager)); err != nil { //nolint:staticcheck // SSA via Patch
+			return ctrl.Result{}, fmt.Errorf("applying CiliumNetworkPolicy %s: %w", cnp.GetName(), err)
+		}
+	}
 
 	apimeta.SetStatusCondition(&cp.Status.Conditions, metav1.Condition{
 		Type:               conditions.ConditionNetworkPoliciesReady,
@@ -189,13 +197,20 @@ func (r *NetworkPoliciesReconciler) buildPolicies(ctx context.Context, cp *openc
 		versityPeerFn = VersityGWEgressPeer
 	}
 
-	vaultPeer, err := vaultPeerFn(cp.Spec.Platform.Vault.Address)
-	if err != nil {
-		return nil, fmt.Errorf("resolving vault egress peer: %w", err)
+	var vaultPeer networkingv1.NetworkPolicyPeer
+	var versityPeer networkingv1.NetworkPolicyPeer
+	var err error
+	if cp.Spec.Platform.Vault.Address != "" {
+		vaultPeer, err = vaultPeerFn(cp.Spec.Platform.Vault.Address)
+		if err != nil {
+			return nil, fmt.Errorf("resolving vault egress peer: %w", err)
+		}
 	}
-	versityPeer, err := versityPeerFn(cp.Spec.Platform.ObjectStorage.Endpoint)
-	if err != nil {
-		return nil, fmt.Errorf("resolving versitygw egress peer: %w", err)
+	if cp.Spec.Platform.ObjectStorage.Endpoint != "" {
+		versityPeer, err = versityPeerFn(cp.Spec.Platform.ObjectStorage.Endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("resolving object-storage egress peer: %w", err)
+		}
 	}
 
 	// Resolve the concrete Kubernetes API-server endpoint IPs and port(s) at
@@ -211,12 +226,9 @@ func (r *NetworkPoliciesReconciler) buildPolicies(ctx context.Context, cp *openc
 		apiEgress = KubernetesAPIEgressPeersSyntax()
 	}
 
-	return []networkingv1.NetworkPolicy{
+	policies := []networkingv1.NetworkPolicy{
 		r.defaultDenyAll(ns),
 		r.allowDNSEgress(ns),
-		r.allowVaultEgress(ns, vaultPeer),
-		r.allowVersityGWEgress(ns, versityPeer),
-		r.allowLogsEgress(ns, versityPeer),
 		r.allowCNPGKubernetesAPIEgress(ns, apiEgress),
 		r.smdPolicy(ns),
 		r.tokensmithPolicy(ns, vaultPeer),
@@ -228,7 +240,40 @@ func (r *NetworkPoliciesReconciler) buildPolicies(ctx context.Context, cp *openc
 		r.funicularPolicy(ns, versityPeer),
 		r.postgresIngressPolicy(ns),
 		r.postgresEgressPolicy(ns),
-	}, nil
+	}
+	if cp.Spec.Platform.Vault.Address != "" {
+		policies = append(policies, r.allowVaultEgress(ns, vaultPeer))
+	}
+	if cp.Spec.Platform.ObjectStorage.Endpoint != "" {
+		policies = append(policies, r.allowVersityGWEgress(ns, versityPeer), r.allowLogsEgress(ns, versityPeer))
+	}
+	return policies, nil
+}
+
+func (r *NetworkPoliciesReconciler) ciliumNetworkPolicyAvailable() bool {
+	_, err := r.Client.RESTMapper().RESTMapping(schema.GroupKind{Group: "cilium.io", Kind: "CiliumNetworkPolicy"}, "v2")
+	return err == nil
+}
+
+func (r *NetworkPoliciesReconciler) ciliumGatewayPolicy(cp *openchamiv1alpha1.OpenCHAMIControlPlane) *unstructured.Unstructured {
+	ports := []any{
+		map[string]any{"port": fmt.Sprintf("%d", smdPort), "protocol": "TCP"},
+		map[string]any{"port": fmt.Sprintf("%d", bootServicePort), "protocol": "TCP"},
+		map[string]any{"port": fmt.Sprintf("%d", metadataServicePort), "protocol": "TCP"},
+	}
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "cilium.io/v2", "kind": "CiliumNetworkPolicy",
+		"metadata": map[string]any{"name": "allow-cilium-gateway", "namespace": ControlPlaneNamespace(cp)},
+		"spec": map[string]any{
+			"endpointSelector": map[string]any{"matchExpressions": []any{map[string]any{
+				"key": labelAppName, "operator": "In", "values": []any{ServiceSMD, ServiceBootService, ServiceMetadataService},
+			}}},
+			"ingress": []any{map[string]any{
+				"fromEntities": []any{"ingress"},
+				"toPorts":      []any{map[string]any{"ports": ports}},
+			}},
+		},
+	}}
 }
 
 // objectMeta builds the common ObjectMeta for every NetworkPolicy in this

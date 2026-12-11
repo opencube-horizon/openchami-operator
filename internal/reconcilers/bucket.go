@@ -37,7 +37,49 @@ func (r *BucketReconciler) Reconcile(ctx context.Context, cp *openchamiv1alpha1.
 	log := logging.Enrich(ctx, cp, "bucket")
 	log.Info("reconciling boot-images bucket")
 
-	if r.S3Client == nil {
+	if cp.Spec.Platform.ObjectStorage.Endpoint == "" {
+		apimeta.SetStatusCondition(&cp.Status.Conditions, metav1.Condition{
+			Type:               conditions.ConditionBucketReady,
+			Status:             metav1.ConditionTrue,
+			Reason:             conditions.ReasonNotConfigured,
+			Message:            "object storage not configured",
+			ObservedGeneration: cp.Generation,
+		})
+		return ctrl.Result{}, nil
+	}
+
+	s3Client := r.S3Client
+	if ref := cp.Spec.Platform.ObjectStorage.CredentialsSecretRef; ref != nil {
+		var source corev1.Secret
+		if err := r.Client.Get(ctx, types.NamespacedName{Namespace: cp.Namespace, Name: ref.Name}, &source); err != nil {
+			return ctrl.Result{}, fmt.Errorf("reading object-storage credentials Secret: %w", err)
+		}
+		accessKey, accessKeyOK := source.Data[ref.EffectiveAccessKeyKey()]
+		secretKey, secretKeyOK := source.Data[ref.EffectiveSecretKeyKey()]
+		if !accessKeyOK || !secretKeyOK || len(accessKey) == 0 || len(secretKey) == 0 {
+			return ctrl.Result{}, fmt.Errorf("object-storage credentials Secret %s/%s is missing configured keys", cp.Namespace, ref.Name)
+		}
+		managed := &corev1.Secret{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+			ObjectMeta: metav1.ObjectMeta{Name: SecretName(cp, SuffixS3Credentials), Namespace: ControlPlaneNamespace(cp)},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{s3AccessKeyKey: accessKey, s3SecretKeyKey: secretKey},
+		}
+		if err := r.Client.Patch(ctx, managed, client.Apply, client.FieldOwner(fieldManager)); err != nil { //nolint:staticcheck // SSA via Patch
+			return ctrl.Result{}, fmt.Errorf("applying managed S3 credentials Secret: %w", err)
+		}
+		var err error
+		s3Client, err = s3.NewClient(ctx, s3.Config{
+			Endpoint:  cp.Spec.Platform.ObjectStorage.Endpoint,
+			AccessKey: string(accessKey), SecretKey: string(secretKey),
+			TLSInsecure: cp.Spec.Platform.ObjectStorage.TLSInsecure,
+		})
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("constructing S3 client: %w", err)
+		}
+	}
+
+	if s3Client == nil {
 		apimeta.SetStatusCondition(&cp.Status.Conditions, metav1.Condition{
 			Type:               conditions.ConditionBucketReady,
 			Status:             metav1.ConditionFalse,
@@ -69,7 +111,7 @@ func (r *BucketReconciler) Reconcile(ctx context.Context, cp *openchamiv1alpha1.
 	}
 
 	bucket := BootBucketName(cp)
-	if err := r.S3Client.EnsureBucket(ctx, bucket); err != nil {
+	if err := s3Client.EnsureBucket(ctx, bucket); err != nil {
 		apimeta.SetStatusCondition(&cp.Status.Conditions, metav1.Condition{
 			Type:               conditions.ConditionBucketReady,
 			Status:             metav1.ConditionFalse,

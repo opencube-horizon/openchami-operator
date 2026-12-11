@@ -90,6 +90,21 @@ func (r *VaultReconciler) Reconcile(ctx context.Context, cp *openchamiv1alpha1.O
 	log := logging.Enrich(ctx, cp, "vault")
 	log.Info("reconciling vault configuration")
 
+	if cp.Spec.Platform.Vault.Address == "" {
+		if err := r.ensureKubernetesSecrets(ctx, cp); err != nil {
+			return r.fail(cp, fmt.Errorf("ensuring Kubernetes secrets: %w", err))
+		}
+		apimeta.SetStatusCondition(&cp.Status.Conditions, metav1.Condition{
+			Type:               conditions.ConditionVaultConfigured,
+			Status:             metav1.ConditionTrue,
+			Reason:             conditions.ReasonNotConfigured,
+			Message:            "Vault not used; Kubernetes Secrets are managed directly",
+			ObservedGeneration: cp.Generation,
+		})
+		cp.Status.VaultPathPrefix = ""
+		return ctrl.Result{}, nil
+	}
+
 	if r.VaultClient == nil {
 		apimeta.SetStatusCondition(&cp.Status.Conditions, metav1.Condition{
 			Type:               conditions.ConditionVaultConfigured,
@@ -247,6 +262,9 @@ func (r *VaultReconciler) Reconcile(ctx context.Context, cp *openchamiv1alpha1.O
 }
 
 func (r *VaultReconciler) Describe(cp *openchamiv1alpha1.OpenCHAMIControlPlane) ([]client.Object, error) {
+	if cp.Spec.Platform.Vault.Address == "" {
+		return r.describeKubernetesSecrets(cp), nil
+	}
 	paths := vault.Paths(cp.Spec.ClusterName)
 	objs := make([]client.Object, 0, 2+len(vssEntries))
 	// Describe must not contact external services (per SubReconciler contract),
@@ -257,6 +275,71 @@ func (r *VaultReconciler) Describe(cp *openchamiv1alpha1.OpenCHAMIControlPlane) 
 		objs = append(objs, r.buildVaultStaticSecret(cp, e.Suffix, paths))
 	}
 	return objs, nil
+}
+
+func (r *VaultReconciler) ensureKubernetesSecrets(ctx context.Context, cp *openchamiv1alpha1.OpenCHAMIControlPlane) error {
+	for _, spec := range dbRoleSpecs {
+		if cp.Spec.Database.ClientCertAuth && spec.Role == ServiceSMD {
+			continue
+		}
+		password, err := randomHex(32)
+		if err != nil {
+			return fmt.Errorf("generating password for %s: %w", spec.Role, err)
+		}
+		if err := r.ensureSecret(ctx, cp, spec.SecretName(cp), map[string][]byte{
+			VaultKeyDBUsername: []byte(spec.Role),
+			VaultKeyDBPassword: []byte(password),
+		}); err != nil {
+			return err
+		}
+	}
+
+	if cp.Spec.Services.Tokensmith.OIDCProvider == tokensmithOIDCProviderVault {
+		return fmt.Errorf("services.tokensmith.oidcProvider must be external when Vault is not configured")
+	}
+	return nil
+}
+
+func (r *VaultReconciler) ensureSecret(ctx context.Context, cp *openchamiv1alpha1.OpenCHAMIControlPlane, name string, data map[string][]byte) error {
+	key := types.NamespacedName{Namespace: ControlPlaneNamespace(cp), Name: name}
+	var existing corev1.Secret
+	if err := r.Client.Get(ctx, key, &existing); err == nil {
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("reading Secret %s/%s: %w", key.Namespace, key.Name, err)
+	}
+
+	secret := &corev1.Secret{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: ControlPlaneNamespace(cp),
+			Labels: map[string]string{
+				"app.kubernetes.io/managed-by": "openchami-operator",
+				"openchami.org/cluster":        cp.Spec.ClusterName,
+			},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: data,
+	}
+	if err := r.Client.Patch(ctx, secret, client.Apply, client.FieldOwner(fieldManager)); err != nil { //nolint:staticcheck // SSA via Patch
+		return fmt.Errorf("applying Secret %s/%s: %w", secret.Namespace, secret.Name, err)
+	}
+	return nil
+}
+
+func (r *VaultReconciler) describeKubernetesSecrets(cp *openchamiv1alpha1.OpenCHAMIControlPlane) []client.Object {
+	objects := make([]client.Object, 0, len(dbRoleSpecs))
+	for _, spec := range dbRoleSpecs {
+		if cp.Spec.Database.ClientCertAuth && spec.Role == ServiceSMD {
+			continue
+		}
+		objects = append(objects, &corev1.Secret{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+			ObjectMeta: metav1.ObjectMeta{Name: spec.SecretName(cp), Namespace: ControlPlaneNamespace(cp)},
+		})
+	}
+	return objects
 }
 
 func (r *VaultReconciler) fail(cp *openchamiv1alpha1.OpenCHAMIControlPlane, err error) (ctrl.Result, error) {

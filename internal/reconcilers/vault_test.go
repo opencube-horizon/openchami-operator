@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -158,6 +159,46 @@ func TestVaultReconciler_HappyPath(t *testing.T) {
 	}
 	if cp.Status.VaultPathPrefix != paths.SecretPrefix {
 		t.Errorf("expected VaultPathPrefix=%q, got %q", paths.SecretPrefix, cp.Status.VaultPathPrefix)
+	}
+}
+
+func TestVaultReconciler_creates_stable_Kubernetes_Secrets_when_Vault_is_unset(t *testing.T) {
+	// Given
+	scheme := newScheme(t)
+	cp := newControlPlane("alpha")
+	cp.Spec.Platform.Vault = openchamiv1alpha1.VaultSpec{}
+	cp.Spec.Services.Tokensmith.OIDCProvider = tokensmithOIDCProviderExternal
+	cp.Spec.Services.Tokensmith.OIDCIssuerURL = "https://idp.example.test"
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cp).Build()
+	r := &VaultReconciler{Client: c, Recorder: record.NewFakeRecorder(10)}
+
+	// When
+	if _, err := r.Reconcile(context.Background(), cp); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var first corev1.Secret
+	key := types.NamespacedName{Namespace: ControlPlaneNamespace(cp), Name: SecretName(cp, SuffixSMDDB)}
+	if err := c.Get(context.Background(), key, &first); err != nil {
+		t.Fatalf("getting direct Secret: %v", err)
+	}
+	if _, err := r.Reconcile(context.Background(), cp); err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	var second corev1.Secret
+	if err := c.Get(context.Background(), key, &second); err != nil {
+		t.Fatalf("getting stable direct Secret: %v", err)
+	}
+
+	// Then
+	if string(first.Data[VaultKeyDBPassword]) != string(second.Data[VaultKeyDBPassword]) {
+		t.Error("direct Secret password changed across reconciles")
+	}
+	var vss vsov1beta1.VaultStaticSecretList
+	if err := c.List(context.Background(), &vss, client.InNamespace(ControlPlaneNamespace(cp))); err != nil {
+		t.Fatalf("listing VSO objects: %v", err)
+	}
+	if len(vss.Items) != 0 {
+		t.Fatalf("VaultStaticSecrets = %d, want 0", len(vss.Items))
 	}
 }
 

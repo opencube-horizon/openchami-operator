@@ -87,6 +87,23 @@ func TestTokensmithReconciler_AppliesAllResources(t *testing.T) {
 		t.Fatalf("expected 1 container, got %d", len(dep.Spec.Template.Spec.Containers))
 	}
 	cont := dep.Spec.Template.Spec.Containers[0]
+	if got := strings.Join(cont.Args, " "); !strings.Contains(got, "--key-file "+tokensmithKeyPath) {
+		t.Errorf("tokensmith args = %q, want persistent key-file", got)
+	}
+	var signingKey corev1.Secret
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: tokensmithKeySecret}, &signingKey); err != nil {
+		t.Fatalf("getting signing-key Secret: %v", err)
+	}
+	firstKey := string(signingKey.Data["private.pem"])
+	if _, err := r.Reconcile(context.Background(), cp); err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: tokensmithKeySecret}, &signingKey); err != nil {
+		t.Fatalf("getting stable signing-key Secret: %v", err)
+	}
+	if got := string(signingKey.Data["private.pem"]); got != firstKey {
+		t.Error("tokensmith signing key changed across reconciles")
+	}
 
 	var oidcIssuer, tsIssuer, oidcSecretRefName, oidcSecretRefKey string
 	var oidcClientIDRefName, oidcClientIDRefKey string

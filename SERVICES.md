@@ -10,11 +10,11 @@ This file documents the default container images baked into the operator binary 
 
 | Service | Repository | Release Tag | Source |
 |---|---|---|---|
-| SMD | `ghcr.io/openchami/smd` | `v2.20.3` | `internal/reconcilers/images.go` |
-| Tokensmith | `ghcr.io/openchami/tokensmith` | `v0.4.1` | `internal/reconcilers/images.go` |
+| SMD | `ghcr.io/openchami/smd` | `v2.20.5` | `internal/reconcilers/images.go` |
+| Tokensmith | `ghcr.io/openchami/tokensmith` | `v0.4.2` | `internal/reconcilers/images.go` |
 | Boot service | `ghcr.io/openchami/boot-service` | `v0.1.5` | `internal/reconcilers/images.go` |
-| Metadata service | `ghcr.io/openchami/metadata-service` | `v0.1.0` | `internal/reconcilers/images.go` |
-| CoreDHCP | `ghcr.io/openchami/coresmd` | `v0.7.1` | `internal/reconcilers/images.go` |
+| Metadata service | `ghcr.io/openchami/metadata-service` | `v0.2.2` | `internal/reconcilers/images.go` |
+| CoreDHCP | `ghcr.io/openchami/coresmd` | `v0.7.2` | `internal/reconcilers/images.go` |
 | Magellan | `ghcr.io/openchami/magellan` | `v0.5.1` | `internal/reconcilers/images.go` |
 | Funicular collector | `ghcr.io/openchami/legendary-funicular` | `latest` | `internal/reconcilers/images.go` |
 | Logq compactor | `ghcr.io/openchami/openchami-logq-compactor` | `pr-1` | `internal/reconcilers/images.go` |
@@ -45,8 +45,8 @@ Edit `internal/reconcilers/images.go` and update the `builtInImages` map:
 
 ```go
 var builtInImages = map[string]imageDefaults{
-    ServiceSMD:             {Repository: "ghcr.io/openchami/smd", ReleaseTag: "v2.20.3"},
-    ServiceTokensmith:      {Repository: "ghcr.io/openchami/tokensmith", ReleaseTag: "v0.4.1"},
+ServiceSMD:             {Repository: "ghcr.io/openchami/smd", ReleaseTag: "v2.20.5"},
+ServiceTokensmith:      {Repository: "ghcr.io/openchami/tokensmith", ReleaseTag: "v0.4.2"},
     // ... etc
 }
 ```
@@ -72,7 +72,7 @@ spec:
     stream: release   # or omit — release is the default
 ```
 
-**Effect:** SMD uses `v2.20.3`, tokensmith uses `v0.4.1`, etc.
+**Effect:** SMD uses `v2.20.5`, tokensmith uses `v0.4.2`, etc.
 
 #### `bleedingEdge`
 

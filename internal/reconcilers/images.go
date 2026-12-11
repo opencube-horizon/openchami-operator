@@ -49,11 +49,11 @@ const imageTagLatest = "latest"
 // When a new release ships upstream, bump the value here and update
 // SERVICES.md.
 var builtInImages = map[string]imageDefaults{
-	ServiceSMD:             {Repository: "ghcr.io/openchami/smd", ReleaseTag: "v2.20.3"},
-	ServiceTokensmith:      {Repository: "ghcr.io/openchami/tokensmith", ReleaseTag: "v0.4.1"},
+	ServiceSMD:             {Repository: "ghcr.io/openchami/smd", ReleaseTag: "v2.20.5"},
+	ServiceTokensmith:      {Repository: "ghcr.io/openchami/tokensmith", ReleaseTag: "v0.4.2"},
 	ServiceBootService:     {Repository: "ghcr.io/openchami/boot-service", ReleaseTag: "v0.1.6"},
-	ServiceMetadataService: {Repository: "ghcr.io/openchami/metadata-service", ReleaseTag: "v0.1.0"},
-	ServiceCoreDHCP:        {Repository: "ghcr.io/openchami/coresmd", ReleaseTag: "v0.7.1"},
+	ServiceMetadataService: {Repository: "ghcr.io/openchami/metadata-service", ReleaseTag: "v0.2.2"},
+	ServiceCoreDHCP:        {Repository: "ghcr.io/openchami/coresmd", ReleaseTag: "v0.7.2"},
 	ServiceMagellan:        {Repository: "ghcr.io/openchami/magellan", ReleaseTag: "v0.5.1"},
 	// network-probe runs the operator's own binary with `probe`
 	// subcommand, so its default repository is the operator image.

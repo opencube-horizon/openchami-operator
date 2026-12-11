@@ -6,6 +6,10 @@ package reconcilers
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"strings"
 	"time"
@@ -13,6 +17,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -32,6 +37,9 @@ const (
 	tokensmithPVCName    = "tokensmith-data"
 	tokensmithDataVolume = "data"
 	tokensmithDataPath   = "/var/lib/tokensmith"
+	tokensmithKeySecret  = "tokensmith-signing-key"
+	tokensmithKeyVolume  = "signing-key"
+	tokensmithKeyPath    = "/etc/tokensmith/signing/private.pem"
 	tokensmithPort       = int32(8080)
 	tokensmithPortName   = "http"
 	tokensmithHealthPath = "/health"
@@ -112,6 +120,9 @@ func (r *TokensmithReconciler) Reconcile(ctx context.Context, cp *openchamiv1alp
 			reasonOIDCConfigInvalid,
 			"tokensmith oidcProvider=external requires oidcIssuerURL")
 		return ctrl.Result{}, fmt.Errorf("tokensmith oidcProvider=external requires oidcIssuerURL")
+	}
+	if err := r.ensureSigningKey(ctx, cp); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	pvc := r.buildPVC(cp)
@@ -197,11 +208,45 @@ func (r *TokensmithReconciler) Reconcile(ctx context.Context, cp *openchamiv1alp
 
 func (r *TokensmithReconciler) Describe(cp *openchamiv1alpha1.OpenCHAMIControlPlane) ([]client.Object, error) {
 	return []client.Object{
+		r.buildSigningKeySecret(cp, nil),
 		r.buildPVC(cp),
 		r.buildDeployment(cp),
 		r.buildService(cp),
 		r.buildPDB(cp),
 	}, nil
+}
+
+func (r *TokensmithReconciler) ensureSigningKey(ctx context.Context, cp *openchamiv1alpha1.OpenCHAMIControlPlane) error {
+	key := types.NamespacedName{Namespace: ControlPlaneNamespace(cp), Name: tokensmithKeySecret}
+	var existing corev1.Secret
+	if err := r.Client.Get(ctx, key, &existing); err == nil {
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("reading tokensmith signing-key Secret: %w", err)
+	}
+
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return fmt.Errorf("generating tokensmith signing key: %w", err)
+	}
+	data := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(privateKey)})
+	secret := r.buildSigningKeySecret(cp, data)
+	if err := r.Client.Patch(ctx, secret, client.Apply, client.FieldOwner(fieldManager)); err != nil { //nolint:staticcheck // SSA via Patch
+		return fmt.Errorf("applying tokensmith signing-key Secret: %w", err)
+	}
+	return nil
+}
+
+func (r *TokensmithReconciler) buildSigningKeySecret(cp *openchamiv1alpha1.OpenCHAMIControlPlane, key []byte) *corev1.Secret {
+	secret := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: tokensmithKeySecret, Namespace: ControlPlaneNamespace(cp)},
+		Type:       corev1.SecretTypeOpaque,
+	}
+	if key != nil {
+		secret.Data = map[string][]byte{"private.pem": key}
+	}
+	return secret
 }
 
 // podLabels returns the canonical label set for tokensmith pods.
@@ -224,7 +269,11 @@ func tokensmithIssuer(cp *openchamiv1alpha1.OpenCHAMIControlPlane) string {
 }
 
 func (r *TokensmithReconciler) buildPVC(cp *openchamiv1alpha1.OpenCHAMIControlPlane) *corev1.PersistentVolumeClaim {
-	return &corev1.PersistentVolumeClaim{
+	size := cp.Spec.Services.Tokensmith.StorageSize
+	if size.IsZero() {
+		size = resource.MustParse("1Gi")
+	}
+	pvc := &corev1.PersistentVolumeClaim{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaim"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      tokensmithPVCName,
@@ -238,11 +287,15 @@ func (r *TokensmithReconciler) buildPVC(cp *openchamiv1alpha1.OpenCHAMIControlPl
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
 			Resources: corev1.VolumeResourceRequirements{
 				Requests: corev1.ResourceList{
-					corev1.ResourceStorage: resource.MustParse("1Gi"),
+					corev1.ResourceStorage: size,
 				},
 			},
 		},
 	}
+	if cp.Spec.StorageClass != "" {
+		pvc.Spec.StorageClassName = &cp.Spec.StorageClass
+	}
+	return pvc
 }
 
 // tokensmithMTLSEnabled reports whether the service-identity flow is
@@ -325,6 +378,7 @@ func (r *TokensmithReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMICo
 		// cluster FQDN.
 		{Name: tokensmithIssuerEnvName, Value: tokensmithIssuer(cp)},
 	}
+	args := []string{"serve", "--key-file", tokensmithKeyPath}
 
 	switch cp.Spec.Services.Tokensmith.OIDCProvider {
 	case tokensmithOIDCProviderVault:
@@ -409,6 +463,12 @@ func (r *TokensmithReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMICo
 				},
 			},
 		},
+		{
+			Name: tokensmithKeyVolume,
+			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+				SecretName: tokensmithKeySecret, DefaultMode: func() *int32 { mode := int32(0o400); return &mode }(),
+			}},
+		},
 	}
 	mounts := []corev1.VolumeMount{
 		tmpMount,
@@ -416,6 +476,7 @@ func (r *TokensmithReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMICo
 			Name:      tokensmithDataVolume,
 			MountPath: tokensmithDataPath,
 		},
+		{Name: tokensmithKeyVolume, MountPath: tokensmithKeyPath, SubPath: "private.pem", ReadOnly: true},
 	}
 	if tlsEnabled {
 		// Projected volume so tls.crt / tls.key come from the server-cert
@@ -471,6 +532,7 @@ func (r *TokensmithReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMICo
 			Protocol:      corev1.ProtocolTCP,
 		}},
 		Env:            env,
+		Args:           args,
 		VolumeMounts:   mounts,
 		StartupProbe:   startup,
 		LivenessProbe:  liveness,

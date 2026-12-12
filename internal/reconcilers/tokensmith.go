@@ -328,6 +328,9 @@ func (r *TokensmithReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMICo
 	// service-identity condition. This gives users direct control over
 	// when TLS is activated.
 	tlsEnabled := cp.Spec.Services.Tokensmith.TLS.Enabled
+	// Without Vault nothing provisions the confidential OIDC client; TokenSmith only
+	// requires it in vault provider mode, so an absent Secret leaves the values empty.
+	oidcSecretOptional := cp.Spec.Platform.Vault.Address == ""
 
 	env := []corev1.EnvVar{
 		{
@@ -337,7 +340,8 @@ func (r *TokensmithReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMICo
 					LocalObjectReference: corev1.LocalObjectReference{
 						Name: SecretName(cp, SuffixTokensmithOIDC),
 					},
-					Key: tokensmithOIDCClientIDKey,
+					Key:      tokensmithOIDCClientIDKey,
+					Optional: &oidcSecretOptional,
 				},
 			},
 		},
@@ -348,7 +352,8 @@ func (r *TokensmithReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMICo
 					LocalObjectReference: corev1.LocalObjectReference{
 						Name: SecretName(cp, SuffixTokensmithOIDC),
 					},
-					Key: tokensmithOIDCClientSecretKey,
+					Key:      tokensmithOIDCClientSecretKey,
+					Optional: &oidcSecretOptional,
 				},
 			},
 		},

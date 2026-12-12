@@ -578,3 +578,30 @@ func TestTokensmithReconciler_EndpointSchemeReflectsTLS(t *testing.T) {
 		t.Errorf("expected status.services[tokensmith] to be set")
 	}
 }
+
+// TestTokensmithOIDCSecretOptionalWithoutVault checks that the OIDC client
+// Secret is only mandatory when Vault provisions it.
+func TestTokensmithOIDCSecretOptionalWithoutVault(t *testing.T) {
+	for name, vaultAddress := range map[string]string{"secrets mode": "", "vault mode": "https://vault.example.test"} {
+		t.Run(name, func(t *testing.T) {
+			// Given
+			cp := newControlPlane("alpha")
+			cp.Spec.Platform.Vault.Address = vaultAddress
+
+			// When
+			dep := (&TokensmithReconciler{}).buildDeployment(cp)
+
+			// Then
+			wantOptional := vaultAddress == ""
+			for _, e := range dep.Spec.Template.Spec.Containers[0].Env {
+				if e.Name != "OIDC_CLIENT_ID" && e.Name != "OIDC_CLIENT_SECRET" {
+					continue
+				}
+				ref := e.ValueFrom.SecretKeyRef
+				if got := ref.Optional != nil && *ref.Optional; got != wantOptional {
+					t.Errorf("%s optional = %v, want %v", e.Name, got, wantOptional)
+				}
+			}
+		})
+	}
+}

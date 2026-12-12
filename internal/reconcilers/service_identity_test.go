@@ -257,3 +257,34 @@ func TestTokensmithMTLSEnabled_GatesOnCondition(t *testing.T) {
 func containsKeyUsage(usages []cmv1.KeyUsage, want cmv1.KeyUsage) bool {
 	return slices.Contains(usages, want)
 }
+
+// TestServiceIdentityReconciler_ClientCertAuthCertificates checks that
+// database.clientCertAuth yields named, distinct Certificates for SMD and the
+// CNPG replication user.
+func TestServiceIdentityReconciler_ClientCertAuthCertificates(t *testing.T) {
+	// Given
+	cp := newControlPlane(testClusterAlpha)
+	cp.Spec.Database.ClientCertAuth = true
+	r := &ServiceIdentityReconciler{}
+
+	// When
+	objs := r.applyOrder(cp)
+
+	// Then
+	seen := map[string]bool{}
+	for _, obj := range objs {
+		if obj.GetName() == "" {
+			t.Fatalf("%T without a name", obj)
+		}
+		if seen[obj.GetName()] {
+			t.Fatalf("duplicate object name %q", obj.GetName())
+		}
+		seen[obj.GetName()] = true
+	}
+	for _, svc := range []string{ServiceSMD, CNPGReplicationUser} {
+		name := ServiceIdentityClientCertSecretName(cp, svc)
+		if name == "" || !seen[name] {
+			t.Errorf("no client Certificate for %s (secret name %q)", svc, name)
+		}
+	}
+}

@@ -270,7 +270,7 @@ func (r *DatabaseReconciler) buildCNPGCluster(cp *openchamiv1alpha1.OpenCHAMICon
 	if cp.Spec.Database.ClientCertAuth {
 		cluster.Spec.Certificates = &cnpgv1.CertificatesConfiguration{
 			ClientCASecret:       ServiceIdentityCASecretName(cp),
-			ReplicationTLSSecret: ServiceIdentityClientCertSecretName(cp, "streaming_replica"),
+			ReplicationTLSSecret: ServiceIdentityClientCertSecretName(cp, CNPGReplicationUser),
 		}
 		cluster.Spec.PostgresConfiguration.PgHBA = []string{"hostssl smd smd all cert"}
 	}

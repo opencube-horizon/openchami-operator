@@ -168,6 +168,15 @@ const (
 	SuffixBootServiceIdentity     = "boot-service-identity"
 	SuffixMetadataServiceIdentity = "metadata-service-identity"
 
+	// SuffixSMDPostgresClient and SuffixStreamingReplicaClient hold the
+	// PostgreSQL client certificates of database.clientCertAuth (CN=smd and
+	// CN=streaming_replica, see CNPGReplicationUser).
+	SuffixSMDPostgresClient      = "smd-postgres-client"
+	SuffixStreamingReplicaClient = "streaming-replica-client"
+
+	// CNPGReplicationUser is the PostgreSQL role CloudNativePG replicates as.
+	CNPGReplicationUser = "streaming_replica"
+
 	// ServiceIdentityCAKey is the data key the operator stores the
 	// CA certificate under in both the CA Secret and the mirrored
 	// ConfigMap. Matches the BackendTLSPolicy "Core" support level
@@ -409,6 +418,10 @@ func ServiceIdentityClientCertSecretName(cp *openchamiv1alpha1.OpenCHAMIControlP
 		return SecretName(cp, SuffixBootServiceIdentity)
 	case ServiceMetadataService:
 		return SecretName(cp, SuffixMetadataServiceIdentity)
+	case ServiceSMD:
+		return SecretName(cp, SuffixSMDPostgresClient)
+	case CNPGReplicationUser:
+		return SecretName(cp, SuffixStreamingReplicaClient)
 	}
 	return ""
 }

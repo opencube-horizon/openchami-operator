@@ -197,7 +197,11 @@ func (r *SMDReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMIControlPl
 	}
 	if cp.Spec.Database.ClientCertAuth {
 		smdVolumes = append(smdVolumes,
-			corev1.Volume{Name: "postgres-client", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: ServiceIdentityClientCertSecretName(cp, ServiceSMD)}}},
+			corev1.Volume{Name: "postgres-client", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+				SecretName: ServiceIdentityClientCertSecretName(cp, ServiceSMD),
+				// lib/pq rejects a root-owned key file with more than 0640; fsGroup grants SMD read access.
+				DefaultMode: func() *int32 { mode := int32(0o440); return &mode }(),
+			}}},
 			corev1.Volume{Name: "postgres-server-ca", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "openchami-" + cp.Spec.ClusterName + "-postgres-ca"}}},
 		)
 		smdMounts = append(smdMounts,

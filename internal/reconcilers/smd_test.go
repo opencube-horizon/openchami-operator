@@ -196,6 +196,17 @@ func TestSMDReconciler_configures_OIDC_and_client_certificate_auth(t *testing.T)
 			t.Error("smd-init SMD_DBPASS must be absent in client-certificate mode")
 		}
 	}
+	for _, vol := range dep.Spec.Template.Spec.Volumes {
+		if vol.Name != "postgres-client" {
+			continue
+		}
+		if vol.Secret.SecretName == "" {
+			t.Error("postgres-client volume without a Secret name")
+		}
+		if mode := vol.Secret.DefaultMode; mode == nil || *mode&^0o640 != 0 {
+			t.Errorf("postgres-client key mode %v is wider than lib/pq accepts (0640)", mode)
+		}
+	}
 }
 
 func TestSMDReconciler_ReadyWhenAvailable(t *testing.T) {

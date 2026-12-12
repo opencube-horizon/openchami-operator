@@ -7,6 +7,7 @@ package reconcilers
 import (
 	"context"
 	"reflect"
+	"slices"
 	"sort"
 	"testing"
 
@@ -929,5 +930,47 @@ func TestKubernetesAPIEgressPeersSyntax(t *testing.T) {
 	peers := KubernetesAPIEgressPeersSyntax()
 	if len(peers.Peers) != 1 || peers.Peers[0].IPBlock == nil || peers.Peers[0].IPBlock.CIDR != SyntaxOnlyExternalCIDR {
 		t.Fatalf("expected sentinel peer %q, got %+v", SyntaxOnlyExternalCIDR, peers.Peers)
+	}
+}
+
+// TestNetworkPolicies_SecretsModeExternalS3AndUserOIDC covers a control plane
+// without Vault, with S3 behind https and a user OIDC issuer: no egress rule
+// may carry an empty peer, S3 egress uses the endpoint's port, and SMD may
+// reach the external JWKS.
+func TestNetworkPolicies_SecretsModeExternalS3AndUserOIDC(t *testing.T) {
+	// Given
+	cp := newControlPlane("alpha")
+	cp.Spec.Platform.Vault.Address = ""
+	cp.Spec.Platform.ObjectStorage.Endpoint = "https://s3.example.test"
+	cp.Spec.Services.SMD.UserOIDC = &openchamiv1alpha1.OIDCTrustSpec{
+		Issuer: "https://idp.example.test", Audience: "openchami", JWKSURL: "https://idp.example.test/jwks",
+	}
+	r := &NetworkPoliciesReconciler{}
+
+	// When
+	policies, err := r.buildPolicies(context.Background(), cp, false)
+
+	// Then
+	if err != nil {
+		t.Fatalf("buildPolicies: %v", err)
+	}
+	egressPorts := map[string][]int32{}
+	for _, p := range policies {
+		for i, rule := range p.Spec.Egress {
+			for _, peer := range rule.To {
+				if !peerSet(peer) {
+					t.Errorf("%s egress[%d] has an empty peer", p.Name, i)
+				}
+			}
+			for _, port := range rule.Ports {
+				egressPorts[p.Name] = append(egressPorts[p.Name], port.Port.IntVal)
+			}
+		}
+	}
+	if !slices.Contains(egressPorts[policyBootService], 443) || slices.Contains(egressPorts[policyBootService], versityGWPort) {
+		t.Errorf("boot-service egress ports %v, want 443 for S3", egressPorts[policyBootService])
+	}
+	if !slices.Contains(egressPorts[policySMD], httpsExternalPort) {
+		t.Errorf("smd egress ports %v, want %d for the user JWKS", egressPorts[policySMD], httpsExternalPort)
 	}
 }

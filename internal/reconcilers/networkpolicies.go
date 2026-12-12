@@ -7,6 +7,8 @@ package reconcilers
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -226,18 +228,19 @@ func (r *NetworkPoliciesReconciler) buildPolicies(ctx context.Context, cp *openc
 		apiEgress = KubernetesAPIEgressPeersSyntax()
 	}
 
+	s3Port := objectStoragePort(cp.Spec.Platform.ObjectStorage.Endpoint)
 	policies := []networkingv1.NetworkPolicy{
 		r.defaultDenyAll(ns),
 		r.allowDNSEgress(ns),
 		r.allowCNPGKubernetesAPIEgress(ns, apiEgress),
-		r.smdPolicy(ns),
+		r.smdPolicy(ns, cp.Spec.Services.SMD.UserOIDC != nil),
 		r.tokensmithPolicy(ns, vaultPeer),
-		r.bootServicePolicy(ns, versityPeer),
+		r.bootServicePolicy(ns, versityPeer, s3Port),
 		r.metadataServicePolicy(ns),
 		r.coreDHCPPolicy(ns),
 		r.magellanPolicy(ns),
 		r.networkProbePolicy(ns, cp, apiEgress),
-		r.funicularPolicy(ns, versityPeer),
+		r.funicularPolicy(ns, versityPeer, s3Port),
 		r.postgresIngressPolicy(ns),
 		r.postgresEgressPolicy(ns),
 	}
@@ -245,7 +248,7 @@ func (r *NetworkPoliciesReconciler) buildPolicies(ctx context.Context, cp *openc
 		policies = append(policies, r.allowVaultEgress(ns, vaultPeer))
 	}
 	if cp.Spec.Platform.ObjectStorage.Endpoint != "" {
-		policies = append(policies, r.allowVersityGWEgress(ns, versityPeer), r.allowLogsEgress(ns, versityPeer))
+		policies = append(policies, r.allowVersityGWEgress(ns, versityPeer, s3Port), r.allowLogsEgress(ns, versityPeer, s3Port))
 	}
 	return policies, nil
 }
@@ -379,7 +382,7 @@ func (r *NetworkPoliciesReconciler) allowVaultEgress(ns string, peer networkingv
 
 // allowVersityGWEgress permits the boot-service to reach the VersityGW S3
 // endpoint.
-func (r *NetworkPoliciesReconciler) allowVersityGWEgress(ns string, peer networkingv1.NetworkPolicyPeer) networkingv1.NetworkPolicy {
+func (r *NetworkPoliciesReconciler) allowVersityGWEgress(ns string, peer networkingv1.NetworkPolicyPeer, port int32) networkingv1.NetworkPolicy {
 	return networkingv1.NetworkPolicy{
 		TypeMeta:   policyTypeMeta(),
 		ObjectMeta: policyMeta(ns, policyAllowVersityGWEgress),
@@ -388,7 +391,7 @@ func (r *NetworkPoliciesReconciler) allowVersityGWEgress(ns string, peer network
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
 			Egress: []networkingv1.NetworkPolicyEgressRule{{
 				To:    []networkingv1.NetworkPolicyPeer{peer},
-				Ports: []networkingv1.NetworkPolicyPort{portTCP(versityGWPort)},
+				Ports: []networkingv1.NetworkPolicyPort{portTCP(port)},
 			}},
 		},
 	}
@@ -396,7 +399,7 @@ func (r *NetworkPoliciesReconciler) allowVersityGWEgress(ns string, peer network
 
 // allowLogsEgress permits the funicular collector to reach VersityGW for log
 // upload.
-func (r *NetworkPoliciesReconciler) allowLogsEgress(ns string, peer networkingv1.NetworkPolicyPeer) networkingv1.NetworkPolicy {
+func (r *NetworkPoliciesReconciler) allowLogsEgress(ns string, peer networkingv1.NetworkPolicyPeer, port int32) networkingv1.NetworkPolicy {
 	return networkingv1.NetworkPolicy{
 		TypeMeta:   policyTypeMeta(),
 		ObjectMeta: policyMeta(ns, policyAllowLogsEgress),
@@ -405,7 +408,7 @@ func (r *NetworkPoliciesReconciler) allowLogsEgress(ns string, peer networkingv1
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
 			Egress: []networkingv1.NetworkPolicyEgressRule{{
 				To:    []networkingv1.NetworkPolicyPeer{peer},
-				Ports: []networkingv1.NetworkPolicyPort{portTCP(versityGWPort)},
+				Ports: []networkingv1.NetworkPolicyPort{portTCP(port)},
 			}},
 		},
 	}
@@ -450,7 +453,25 @@ func (r *NetworkPoliciesReconciler) allowCNPGKubernetesAPIEgress(ns string, apiE
 
 // smdPolicy admits ingress to SMD from peer services and the gateway, and
 // permits egress to postgres-rw and tokensmith.
-func (r *NetworkPoliciesReconciler) smdPolicy(ns string) networkingv1.NetworkPolicy {
+func (r *NetworkPoliciesReconciler) smdPolicy(ns string, userOIDC bool) networkingv1.NetworkPolicy {
+	egress := []networkingv1.NetworkPolicyEgressRule{
+		{
+			To:    []networkingv1.NetworkPolicyPeer{postgresPeer(ns)},
+			Ports: []networkingv1.NetworkPolicyPort{portTCP(postgresPort)},
+		},
+		{
+			To: []networkingv1.NetworkPolicyPeer{
+				{PodSelector: ptrPodMatch(ServiceTokensmith)},
+			},
+			Ports: []networkingv1.NetworkPolicyPort{portTCP(tokensmithPort)},
+		},
+	}
+	if userOIDC {
+		// The user issuer's JWKS (services.smd.userOIDC.jwksURL) is external.
+		egress = append(egress, networkingv1.NetworkPolicyEgressRule{
+			Ports: []networkingv1.NetworkPolicyPort{portTCP(httpsExternalPort)},
+		})
+	}
 	return networkingv1.NetworkPolicy{
 		TypeMeta:   policyTypeMeta(),
 		ObjectMeta: policyMeta(ns, policySMD),
@@ -470,18 +491,7 @@ func (r *NetworkPoliciesReconciler) smdPolicy(ns string) networkingv1.NetworkPol
 				},
 				Ports: []networkingv1.NetworkPolicyPort{portTCP(smdPort)},
 			}},
-			Egress: []networkingv1.NetworkPolicyEgressRule{
-				{
-					To:    []networkingv1.NetworkPolicyPeer{postgresPeer(ns)},
-					Ports: []networkingv1.NetworkPolicyPort{portTCP(postgresPort)},
-				},
-				{
-					To: []networkingv1.NetworkPolicyPeer{
-						{PodSelector: ptrPodMatch(ServiceTokensmith)},
-					},
-					Ports: []networkingv1.NetworkPolicyPort{portTCP(tokensmithPort)},
-				},
-			},
+			Egress: egress,
 		},
 	}
 }
@@ -490,6 +500,15 @@ func (r *NetworkPoliciesReconciler) smdPolicy(ns string) networkingv1.NetworkPol
 // gateway control plane, and permits egress to Vault and arbitrary HTTPS
 // endpoints (for OIDC discovery).
 func (r *NetworkPoliciesReconciler) tokensmithPolicy(ns string, vaultPeer networkingv1.NetworkPolicyPeer) networkingv1.NetworkPolicy {
+	egress := []networkingv1.NetworkPolicyEgressRule{{
+		Ports: []networkingv1.NetworkPolicyPort{portTCP(httpsExternalPort)},
+	}}
+	if peerSet(vaultPeer) {
+		egress = append([]networkingv1.NetworkPolicyEgressRule{{
+			To:    []networkingv1.NetworkPolicyPeer{vaultPeer},
+			Ports: []networkingv1.NetworkPolicyPort{portTCP(vaultPort)},
+		}}, egress...)
+	}
 	return networkingv1.NetworkPolicy{
 		TypeMeta:   policyTypeMeta(),
 		ObjectMeta: policyMeta(ns, policyTokensmith),
@@ -506,22 +525,38 @@ func (r *NetworkPoliciesReconciler) tokensmithPolicy(ns string, vaultPeer networ
 				},
 				Ports: []networkingv1.NetworkPolicyPort{portTCP(tokensmithPort)},
 			}},
-			Egress: []networkingv1.NetworkPolicyEgressRule{
-				{
-					To:    []networkingv1.NetworkPolicyPeer{vaultPeer},
-					Ports: []networkingv1.NetworkPolicyPort{portTCP(vaultPort)},
-				},
-				{
-					Ports: []networkingv1.NetworkPolicyPort{portTCP(httpsExternalPort)},
-				},
-			},
+			Egress: egress,
 		},
 	}
 }
 
 // bootServicePolicy admits ingress from coredhcp and the gateway, and permits
 // egress to SMD, postgres, VersityGW, and tokensmith.
-func (r *NetworkPoliciesReconciler) bootServicePolicy(ns string, versityPeer networkingv1.NetworkPolicyPeer) networkingv1.NetworkPolicy {
+func (r *NetworkPoliciesReconciler) bootServicePolicy(ns string, versityPeer networkingv1.NetworkPolicyPeer, s3Port int32) networkingv1.NetworkPolicy {
+	egress := []networkingv1.NetworkPolicyEgressRule{
+		{
+			To: []networkingv1.NetworkPolicyPeer{
+				{PodSelector: ptrPodMatch(ServiceSMD)},
+			},
+			Ports: []networkingv1.NetworkPolicyPort{portTCP(smdPort)},
+		},
+		{
+			To:    []networkingv1.NetworkPolicyPeer{postgresPeer(ns)},
+			Ports: []networkingv1.NetworkPolicyPort{portTCP(postgresPort)},
+		},
+		{
+			To: []networkingv1.NetworkPolicyPeer{
+				{PodSelector: ptrPodMatch(ServiceTokensmith)},
+			},
+			Ports: []networkingv1.NetworkPolicyPort{portTCP(tokensmithPort)},
+		},
+	}
+	if peerSet(versityPeer) {
+		egress = append(egress, networkingv1.NetworkPolicyEgressRule{
+			To:    []networkingv1.NetworkPolicyPeer{versityPeer},
+			Ports: []networkingv1.NetworkPolicyPort{portTCP(s3Port)},
+		})
+	}
 	return networkingv1.NetworkPolicy{
 		TypeMeta:   policyTypeMeta(),
 		ObjectMeta: policyMeta(ns, policyBootService),
@@ -538,28 +573,7 @@ func (r *NetworkPoliciesReconciler) bootServicePolicy(ns string, versityPeer net
 				},
 				Ports: []networkingv1.NetworkPolicyPort{portTCP(bootServicePort)},
 			}},
-			Egress: []networkingv1.NetworkPolicyEgressRule{
-				{
-					To: []networkingv1.NetworkPolicyPeer{
-						{PodSelector: ptrPodMatch(ServiceSMD)},
-					},
-					Ports: []networkingv1.NetworkPolicyPort{portTCP(smdPort)},
-				},
-				{
-					To:    []networkingv1.NetworkPolicyPeer{postgresPeer(ns)},
-					Ports: []networkingv1.NetworkPolicyPort{portTCP(postgresPort)},
-				},
-				{
-					To:    []networkingv1.NetworkPolicyPeer{versityPeer},
-					Ports: []networkingv1.NetworkPolicyPort{portTCP(versityGWPort)},
-				},
-				{
-					To: []networkingv1.NetworkPolicyPeer{
-						{PodSelector: ptrPodMatch(ServiceTokensmith)},
-					},
-					Ports: []networkingv1.NetworkPolicyPort{portTCP(tokensmithPort)},
-				},
-			},
+			Egress: egress,
 		},
 	}
 }
@@ -693,19 +707,48 @@ func (r *NetworkPoliciesReconciler) networkProbePolicy(ns string, cp *openchamiv
 
 // funicularPolicy permits the funicular collector DaemonSet to reach VersityGW
 // for log batch upload.
-func (r *NetworkPoliciesReconciler) funicularPolicy(ns string, peer networkingv1.NetworkPolicyPeer) networkingv1.NetworkPolicy {
+func (r *NetworkPoliciesReconciler) funicularPolicy(ns string, peer networkingv1.NetworkPolicyPeer, port int32) networkingv1.NetworkPolicy {
+	egress := []networkingv1.NetworkPolicyEgressRule{}
+	if peerSet(peer) {
+		egress = append(egress, networkingv1.NetworkPolicyEgressRule{
+			To:    []networkingv1.NetworkPolicyPeer{peer},
+			Ports: []networkingv1.NetworkPolicyPort{portTCP(port)},
+		})
+	}
 	return networkingv1.NetworkPolicy{
 		TypeMeta:   policyTypeMeta(),
 		ObjectMeta: policyMeta(ns, policyFunicular),
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: podMatch(ServiceFunicular),
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
-			Egress: []networkingv1.NetworkPolicyEgressRule{{
-				To:    []networkingv1.NetworkPolicyPeer{peer},
-				Ports: []networkingv1.NetworkPolicyPort{portTCP(versityGWPort)},
-			}},
+			Egress:      egress,
 		},
 	}
+}
+
+// peerSet reports whether an optional egress peer (Vault, object storage)
+// was resolved; an empty peer is rejected by the API server.
+func peerSet(p networkingv1.NetworkPolicyPeer) bool {
+	return p.IPBlock != nil || p.PodSelector != nil || p.NamespaceSelector != nil
+}
+
+// objectStoragePort is the TCP port of the S3 endpoint: explicit in the URL,
+// else the scheme default, else VersityGW's.
+func objectStoragePort(endpoint string) int32 {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return versityGWPort
+	}
+	if p, err := strconv.ParseInt(u.Port(), 10, 32); err == nil {
+		return int32(p)
+	}
+	switch u.Scheme {
+	case "https":
+		return httpsExternalPort
+	case "http":
+		return 80
+	}
+	return versityGWPort
 }
 
 // ptrPodMatch returns a pointer to a podSelector matching pods labelled

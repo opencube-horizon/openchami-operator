@@ -177,7 +177,13 @@ func TestSMDReconciler_configures_OIDC_and_client_certificate_auth(t *testing.T)
 	// Then
 	env := map[string]string{}
 	for _, item := range dep.Spec.Template.Spec.Containers[0].Env {
+		if _, dup := env[item.Name]; dup {
+			t.Errorf("duplicate env %s", item.Name)
+		}
 		env[item.Name] = item.Value
+	}
+	if !strings.HasPrefix(env["SMD_JWKS_URL"], "https://idp.example.test/jwks,") {
+		t.Errorf("SMD_JWKS_URL = %q", env["SMD_JWKS_URL"])
 	}
 	if _, exists := env[smdDBPassEnvName]; exists {
 		t.Error("SMD_DBPASS must be absent in client-certificate mode")

@@ -212,7 +212,7 @@ func (r *SMDReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMIControlPl
 	env := []corev1.EnvVar{
 		{Name: "SMD_DBHOST", Value: dbHost}, {Name: "SMD_DBPORT", Value: "5432"},
 		{Name: "SMD_DBNAME", Value: ServiceSMD}, {Name: "SMD_DBUSER", Value: ServiceSMD},
-		{Name: "SMD_JWKS_URL", Value: jwksURL},
+		{Name: "SMD_JWKS_URL", Value: smdJWKSURLs(cp, jwksURL)},
 	}
 	initEnv := []corev1.EnvVar{}
 	if cp.Spec.Database.ClientCertAuth {
@@ -229,7 +229,6 @@ func (r *SMDReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMIControlPl
 			corev1.EnvVar{Name: "SMD_AUTH_BACKEND", Value: "tokensmith"},
 			corev1.EnvVar{Name: "SMD_AUTH_ISSUER", Value: oidc.Issuer + "," + tokensmithIssuer(cp)},
 			corev1.EnvVar{Name: "SMD_AUTH_AUDIENCES", Value: oidc.Audience + ",hsm"},
-			corev1.EnvVar{Name: "SMD_JWKS_URL", Value: oidc.JWKSURL + "," + jwksURL},
 		)
 	}
 
@@ -388,4 +387,13 @@ func (r *SMDReconciler) buildPDB(cp *openchamiv1alpha1.OpenCHAMIControlPlane) *p
 			Selector:     &metav1.LabelSelector{MatchLabels: labels},
 		},
 	}
+}
+
+// smdJWKSURLs lists the user issuer's JWKS before TokenSmith's when
+// services.smd.userOIDC is set.
+func smdJWKSURLs(cp *openchamiv1alpha1.OpenCHAMIControlPlane, tokensmithJWKS string) string {
+	if oidc := cp.Spec.Services.SMD.UserOIDC; oidc != nil {
+		return oidc.JWKSURL + "," + tokensmithJWKS
+	}
+	return tokensmithJWKS
 }

@@ -194,6 +194,9 @@ func TestSMDReconciler_configures_OIDC_and_client_certificate_auth(t *testing.T)
 	if env["SMD_AUTH_ISSUER"] != "https://idp.example.test,https://alpha.test.local" {
 		t.Errorf("SMD_AUTH_ISSUER = %q", env["SMD_AUTH_ISSUER"])
 	}
+	if env["SMD_AUTH_EXTERNAL_ISSUERS"] != "https://idp.example.test" {
+		t.Errorf("SMD_AUTH_EXTERNAL_ISSUERS = %q", env["SMD_AUTH_EXTERNAL_ISSUERS"])
+	}
 	if !strings.Contains(env["SMD_DBOPTS"], "sslmode=verify-full") {
 		t.Errorf("SMD_DBOPTS = %q", env["SMD_DBOPTS"])
 	}

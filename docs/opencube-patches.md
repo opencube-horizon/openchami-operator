@@ -21,7 +21,10 @@ These fork patches are opt-in. Existing CRs with Vault, object storage, and
    default. The Deployment uses `Recreate`, replicas are fixed to one, and the
    dead database environment variables are absent.
 6. **SMD auth and passwordless PostgreSQL** — `services.smd.userOIDC` adds the
-   user issuer to TokenSmith's service issuer. `database.clientCertAuth: true`
+   user issuer to TokenSmith's service issuer and marks it external
+   (`SMD_AUTH_EXTERNAL_ISSUERS`, needs our SMD and TokenSmith forks): its tokens
+   are standard OIDC tokens without TokenSmith's session claims or thumbprint key
+   ids. `database.clientCertAuth: true`
    mounts an SMD certificate issued by the per-cluster service-identity CA and
    configures `sslmode=verify-full`.
 7. **Persistent TokenSmith identity** — an RSA PKCS#1 signing key is generated

@@ -228,6 +228,7 @@ func (r *SMDReconciler) buildDeployment(cp *openchamiv1alpha1.OpenCHAMIControlPl
 		env = append(env,
 			corev1.EnvVar{Name: "SMD_AUTH_BACKEND", Value: "tokensmith"},
 			corev1.EnvVar{Name: "SMD_AUTH_ISSUER", Value: oidc.Issuer + "," + tokensmithIssuer(cp)},
+			corev1.EnvVar{Name: "SMD_AUTH_EXTERNAL_ISSUERS", Value: oidc.Issuer},
 			corev1.EnvVar{Name: "SMD_AUTH_AUDIENCES", Value: oidc.Audience + ",hsm"},
 		)
 	}

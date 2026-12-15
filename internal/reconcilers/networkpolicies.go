@@ -78,6 +78,7 @@ const (
 	policyAllowVersityGWEgress         = "allow-versitygw-egress"
 	policyAllowLogsEgress              = "allow-logs-egress"
 	policyAllowCNPGKubernetesAPIEgress = "allow-cnpg-kubernetes-api-egress"
+	ciliumKubernetesAPIPolicyName      = "allow-kube-apiserver"
 	policySMD                          = "smd-policy"
 	policyTokensmith                   = "tokensmith-policy"
 	policyBootService                  = "boot-service-policy"
@@ -141,10 +142,19 @@ func (r *NetworkPoliciesReconciler) Reconcile(ctx context.Context, cp *openchami
 			return ctrl.Result{}, fmt.Errorf("applying network policy %s: %w", p.Name, err)
 		}
 	}
-	if gatewayClassName(cp) != "envoy" && r.ciliumNetworkPolicyAvailable() {
-		cnp := r.ciliumGatewayPolicy(cp)
-		if err := r.Client.Patch(ctx, cnp, client.Apply, client.ForceOwnership, client.FieldOwner(fieldManager)); err != nil { //nolint:staticcheck // SSA via Patch
-			return ctrl.Result{}, fmt.Errorf("applying CiliumNetworkPolicy %s: %w", cnp.GetName(), err)
+	if r.ciliumNetworkPolicyAvailable() {
+		apiEgress, err := KubernetesAPIEgressPeers(ctx, r.Client)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("resolving kubernetes API egress ports: %w", err)
+		}
+		cnps := []*unstructured.Unstructured{r.ciliumKubernetesAPIPolicy(cp, apiEgress.Ports)}
+		if gatewayClassName(cp) != "envoy" {
+			cnps = append(cnps, r.ciliumGatewayPolicy(cp))
+		}
+		for _, cnp := range cnps {
+			if err := r.Client.Patch(ctx, cnp, client.Apply, client.ForceOwnership, client.FieldOwner(fieldManager)); err != nil { //nolint:staticcheck // SSA via Patch
+				return ctrl.Result{}, fmt.Errorf("applying CiliumNetworkPolicy %s: %w", cnp.GetName(), err)
+			}
 		}
 	}
 
@@ -256,6 +266,34 @@ func (r *NetworkPoliciesReconciler) buildPolicies(ctx context.Context, cp *openc
 func (r *NetworkPoliciesReconciler) ciliumNetworkPolicyAvailable() bool {
 	_, err := r.Client.RESTMapper().RESTMapping(schema.GroupKind{Group: "cilium.io", Kind: "CiliumNetworkPolicy"}, "v2")
 	return err == nil
+}
+
+// ciliumKubernetesAPIPolicy admits the pods that use the Kubernetes API (CNPG
+// instances, network probe) to Cilium's kube-apiserver entity. Cilium does not
+// match node addresses against NetworkPolicy ipBlocks (unless
+// policyCIDRMatchMode includes nodes), so allow-cnpg-kubernetes-api-egress alone
+// does not admit an API server on a node address.
+func (r *NetworkPoliciesReconciler) ciliumKubernetesAPIPolicy(cp *openchamiv1alpha1.OpenCHAMIControlPlane, apiPorts []int32) *unstructured.Unstructured {
+	ns := ControlPlaneNamespace(cp)
+	ports := make([]any, 0, len(apiPorts))
+	for _, p := range apiPorts {
+		ports = append(ports, map[string]any{"port": fmt.Sprintf("%d", p), "protocol": "TCP"})
+	}
+	egress := []any{map[string]any{
+		"toEntities": []any{"kube-apiserver"},
+		"toPorts":    []any{map[string]any{"ports": ports}},
+	}}
+	spec := func(labels map[string]any) map[string]any {
+		return map[string]any{"endpointSelector": map[string]any{"matchLabels": labels}, "egress": egress}
+	}
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "cilium.io/v2", "kind": "CiliumNetworkPolicy",
+		"metadata": map[string]any{"name": ciliumKubernetesAPIPolicyName, "namespace": ns},
+		"specs": []any{
+			spec(map[string]any{cnpgClusterLabel: cnpgClusterNameForNS(ns)}),
+			spec(map[string]any{labelAppName: ServiceNetworkProbe}),
+		},
+	}}
 }
 
 func (r *NetworkPoliciesReconciler) ciliumGatewayPolicy(cp *openchamiv1alpha1.OpenCHAMIControlPlane) *unstructured.Unstructured {

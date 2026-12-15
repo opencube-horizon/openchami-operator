@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -16,7 +17,9 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/managedfields"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -972,5 +975,90 @@ func TestNetworkPolicies_SecretsModeExternalS3AndUserOIDC(t *testing.T) {
 	}
 	if !slices.Contains(egressPorts[policySMD], httpsExternalPort) {
 		t.Errorf("smd egress ports %v, want %d for the user JWKS", egressPorts[policySMD], httpsExternalPort)
+	}
+}
+
+// restMapperWithCilium makes the cilium.io/v2 CiliumNetworkPolicy kind known,
+// as on a cluster with Cilium as CNI.
+func restMapperWithCilium() apimeta.RESTMapper {
+	gv := schema.GroupVersion{Group: "cilium.io", Version: "v2"}
+	m := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{gv})
+	m.Add(gv.WithKind("CiliumNetworkPolicy"), apimeta.RESTScopeNamespace)
+	return m
+}
+
+// TestNetworkPoliciesReconciler_CiliumKubernetesAPIPolicy covers Cilium's
+// ipBlock semantics: an API server on a node address is only reachable through
+// the kube-apiserver entity, whatever the gateway class.
+func TestNetworkPoliciesReconciler_CiliumKubernetesAPIPolicy(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cilium       bool
+		gatewayClass string
+		wantAPI      bool
+		wantGateway  bool
+	}{
+		"cilium, cilium gateway": {true, "cilium", true, true},
+		"cilium, envoy gateway":  {true, "envoy", true, false},
+		"no cilium":              {false, "cilium", false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Given
+			cp := newInClusterNetworkPolicyCluster("alpha")
+			cp.Spec.Networking.GatewayClass = tc.gatewayClass
+			b := fake.NewClientBuilder().WithScheme(newScheme(t)).
+				WithObjects(cp, kubernetesEndpoints(testAPIServerIP)).
+				WithTypeConverters(managedfields.NewDeducedTypeConverter())
+			if tc.cilium {
+				b = b.WithRESTMapper(restMapperWithCilium())
+			}
+			c := b.Build()
+			r := &NetworkPoliciesReconciler{Client: c, Recorder: record.NewFakeRecorder(20)}
+
+			// When
+			if _, err := r.Reconcile(context.Background(), cp); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+
+			// Then
+			get := func(name string) (*unstructured.Unstructured, bool) {
+				u := &unstructured.Unstructured{}
+				u.SetAPIVersion("cilium.io/v2")
+				u.SetKind("CiliumNetworkPolicy")
+				err := c.Get(context.Background(), client.ObjectKey{Namespace: ControlPlaneNamespace(cp), Name: name}, u)
+				return u, err == nil
+			}
+			api, gotAPI := get(ciliumKubernetesAPIPolicyName)
+			if _, gotGateway := get("allow-cilium-gateway"); gotGateway != tc.wantGateway {
+				t.Errorf("gateway CNP present = %v, want %v", gotGateway, tc.wantGateway)
+			}
+			if gotAPI != tc.wantAPI {
+				t.Fatalf("API CNP present = %v, want %v", gotAPI, tc.wantAPI)
+			}
+			if !gotAPI {
+				return
+			}
+			specs, _, _ := unstructured.NestedSlice(api.Object, "specs")
+			selectors := []string{}
+			for _, s := range specs {
+				spec := s.(map[string]any)
+				labels, _, _ := unstructured.NestedStringMap(spec, "endpointSelector", "matchLabels")
+				for k, v := range labels {
+					selectors = append(selectors, k+"="+v)
+				}
+				egress := spec["egress"].([]any)[0].(map[string]any)
+				entities, _, _ := unstructured.NestedStringSlice(egress, "toEntities")
+				ports := egress["toPorts"].([]any)[0].(map[string]any)["ports"].([]any)
+				port := ports[0].(map[string]any)["port"]
+				if !slices.Equal(entities, []string{"kube-apiserver"}) || port != strconv.Itoa(int(testAPIServerPort)) {
+					t.Errorf("egress = %v to port %v, want kube-apiserver:%d", entities, port, testAPIServerPort)
+				}
+			}
+			sort.Strings(selectors)
+			want := []string{cnpgClusterLabel + "=" + cnpgClusterNameForNS(ControlPlaneNamespace(cp)), labelAppName + "=" + ServiceNetworkProbe}
+			sort.Strings(want)
+			if !slices.Equal(selectors, want) {
+				t.Errorf("endpoint selectors = %v, want %v", selectors, want)
+			}
+		})
 	}
 }

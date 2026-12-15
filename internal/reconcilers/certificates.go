@@ -33,11 +33,12 @@ const (
 	// certDuration is the lifetime requested for the gateway TLS certificate.
 	certDuration = 72 * time.Hour
 	// certRenewBefore is the lead time before NotAfter at which cert-manager
-	// renews the certificate.
-	certRenewBefore = 12 * time.Hour
+	// renews the certificate. It must exceed certWarningGap and certImminentGap,
+	// so that a certificate only warns or degrades when renewal has failed.
+	certRenewBefore = 36 * time.Hour
 
 	// certWarningGap is the threshold below which a Warning Event is recorded.
-	certWarningGap = 48 * time.Hour
+	certWarningGap = 30 * time.Hour
 	// certImminentGap is the threshold below which the cert is considered
 	// imminently expiring (CertificatesValid=False/ExpirationImminent).
 	certImminentGap = 24 * time.Hour

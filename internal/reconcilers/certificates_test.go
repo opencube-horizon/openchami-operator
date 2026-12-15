@@ -80,8 +80,8 @@ func TestCertificatesReconciler_AppliesCertificate(t *testing.T) {
 	if cert.Spec.Duration == nil || cert.Spec.Duration.Duration != 72*time.Hour {
 		t.Errorf("Certificate.Duration=%v want 72h", cert.Spec.Duration)
 	}
-	if cert.Spec.RenewBefore == nil || cert.Spec.RenewBefore.Duration != 12*time.Hour {
-		t.Errorf("Certificate.RenewBefore=%v want 12h", cert.Spec.RenewBefore)
+	if cert.Spec.RenewBefore == nil || cert.Spec.RenewBefore.Duration != 36*time.Hour {
+		t.Errorf("Certificate.RenewBefore=%v want 36h", cert.Spec.RenewBefore)
 	}
 	if cert.Spec.IssuerRef.Kind != "ClusterIssuer" {
 		t.Errorf("Certificate.IssuerRef.Kind=%q want ClusterIssuer", cert.Spec.IssuerRef.Kind)
@@ -100,7 +100,7 @@ func TestCertificatesReconciler_HappyPath(t *testing.T) {
 	scheme := newScheme(t)
 	cp := newControlPlane("alpha")
 
-	notAfter := time.Now().Add(48 * time.Hour)
+	notAfter := time.Now().Add(28 * time.Hour)
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      GatewayTLSSecretName(cp),
@@ -131,14 +131,14 @@ func TestCertificatesReconciler_HappyPath(t *testing.T) {
 		t.Errorf("CertExpiryTime %q not RFC3339: %v", cp.Status.CertExpiryTime, err)
 	}
 
-	// gap < 48h — expect Warning Event
+	// gap < certWarningGap (30h) — expect Warning Event
 	select {
 	case ev := <-rec.Events:
 		if !contains(ev, conditions.ReasonExpirationImminent) {
 			t.Errorf("expected ExpirationImminent Warning event, got %q", ev)
 		}
 	default:
-		t.Errorf("expected a Warning event for <48h cert, got none")
+		t.Errorf("expected a Warning event for <30h cert, got none")
 	}
 }
 
@@ -287,4 +287,39 @@ func contains(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+// TestCertificatesReconciler_DueForRenewalIsNotDegraded covers the normal
+// renewal cycle: until cert-manager renews (certRenewBefore before NotAfter),
+// the certificate is valid and raises no warning. With renewal later than the
+// imminent threshold, every cycle degraded the control plane and blocked the
+// gateway reconcile.
+func TestCertificatesReconciler_DueForRenewalIsNotDegraded(t *testing.T) {
+	// Given
+	cp := newControlPlane("alpha")
+	notAfter := time.Now().Add(certRenewBefore + time.Minute)
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: GatewayTLSSecretName(cp), Namespace: ControlPlaneNamespace(cp)},
+		Type:       corev1.SecretTypeTLS,
+		Data:       map[string][]byte{corev1.TLSCertKey: makeTestCert(t, notAfter)},
+	}
+	c := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(cp, secret).Build()
+	rec := record.NewFakeRecorder(10)
+	r := &CertificatesReconciler{Client: c, Recorder: rec}
+
+	// When
+	if _, err := r.Reconcile(context.Background(), cp); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	// Then
+	cond := apimeta.FindStatusCondition(cp.Status.Conditions, conditions.ConditionCertificatesValid)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("CertificatesValid = %+v, want True right before renewal", cond)
+	}
+	select {
+	case ev := <-rec.Events:
+		t.Errorf("unexpected event right before renewal: %q", ev)
+	default:
+	}
 }
